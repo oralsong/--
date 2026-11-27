@@ -1,0 +1,7 @@
+pypdf>=6.0,<8
+mss>=10.0,<11
+Pillow>=11.0,<14
+pystray>=0.19,<1
+pypinyin>=0.55,<1
+jieba>=0.42,<1
+uiautomation>=2.0,<3

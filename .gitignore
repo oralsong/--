@@ -1,0 +1,10 @@
+__pycache__/
+*.py[cod]
+.venv/
+.venv-app/
+*.log
+ui.png
+settings.png
+window.png
+desktop.png
+.pytest_cache/
