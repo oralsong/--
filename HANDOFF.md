@@ -6,13 +6,13 @@
 
 - 源码：`C:\Users\win11\Desktop\app`
 - 桌面程序：`C:\Users\win11\Desktop\TaskPilot.exe`
-- 当前 EXE SHA256：`6776A4832980840647F9AC123E47F0A2776502CF3B97756D93CD9FEED9787B9A`
+- 当前 EXE SHA256：`BDE1FC71ABBA05DF95E42AD7931739CBFD3426A346A19F96038FC3BA9C580208`
 - 旧版备份：`C:\Users\win11\.codex\visualizations\2026\11\25\01a212d9-76bb-7703-903f-63f3f7dc4578\dist-previous\TaskPilot.exe`
 - Python 环境：`C:\Users\win11\.codex\visualizations\2026\11\25\01a212d9-76bb-7703-903f-63f3f7dc4578\.venv-app\Scripts\python.exe`
 
 ## 当前验证状态
 
-- 自动测试：111 项通过。
+- 自动测试：112 项通过。
 - `py_compile`：通过。
 - 桌面 `TaskPilot.exe` 已替换为最新版，哈希见上。
 - 使用 `training_cases\case3_bs\01-BS模式` 完成真实三文件修改：
@@ -36,6 +36,7 @@
 
 - 读取任务文件夹里的文档、PDF、代码和附件。
 - 支持快捷键启动、暂停/继续、停止、重新开始。
+- 设置页支持修改启动、暂停/继续和重新开始快捷键；保存后立即重新注册。
 - 关闭主窗口直接进入托盘，不弹提示。
 - 用户要求：运行/暂停/恢复/报错均不弹窗、不显示托盘通知，只使用声音。
 - 主界面标题为 `sb游戏修改器`。

@@ -215,6 +215,9 @@ class MainWindow:
     def _make_variables(self) -> None:
         self.folder_var = tk.StringVar(value=self.config.task_folder)
         self.hotkey_var = tk.StringVar(value=self.config.hotkey)
+        self.pause_hotkey_var = tk.StringVar(
+            value=self.config.pause_hotkey
+        )
         self.restart_hotkey_var = tk.StringVar(
             value=self.config.restart_hotkey
         )
@@ -891,18 +894,24 @@ class MainWindow:
             font=(FONT, 8),
         ).grid(row=1, column=2, sticky="e")
         self._field_label(body, 2, "暂停 / 继续")
+        self.pause_capture_button = IconButton(
+            body,
+            self.icons,
+            "keyboard",
+            self._display_hotkey(self.config.pause_hotkey),
+            lambda: self._begin_hotkey_capture("pause"),
+            tone="default",
+            font_size=9,
+        )
+        self.pause_capture_button.grid(
+            row=2,
+            column=1,
+            sticky="w",
+            pady=5,
+        )
         tk.Label(
             body,
-            text="Ctrl+Alt+P",
-            bg=SURFACE_ALT,
-            fg=TEXT,
-            font=(MONO, 9),
-            padx=10,
-            pady=8,
-        ).grid(row=2, column=1, sticky="w", pady=5)
-        tk.Label(
-            body,
-            text="执行中也可再次按启动快捷键",
+            text="执行中用于暂停和继续",
             bg=SURFACE,
             fg=SUBTLE,
             font=(FONT, 8),
@@ -1553,11 +1562,12 @@ class MainWindow:
     def _begin_hotkey_capture(self, target: str = "start") -> None:
         self._capturing_hotkey = True
         self._capture_target = target
-        button = (
-            self.restart_capture_button
-            if target == "restart"
-            else self.capture_button
-        )
+        buttons = {
+            "start": self.capture_button,
+            "pause": self.pause_capture_button,
+            "restart": self.restart_capture_button,
+        }
+        button = buttons.get(target, self.capture_button)
         button.configure(text="请按下组合键…")
         button.configure(
             image=self.icons.get("keyboard", ACCENT, 17)
@@ -1574,6 +1584,10 @@ class MainWindow:
             self._binding_id = None
         self.capture_button.configure(
             text=self._display_hotkey(self.config.hotkey),
+            image=self.icons.get("keyboard", TEXT, 17),
+        )
+        self.pause_capture_button.configure(
+            text=self._display_hotkey(self.config.pause_hotkey),
             image=self.icons.get("keyboard", TEXT, 17),
         )
         self.restart_capture_button.configure(
@@ -1607,18 +1621,24 @@ class MainWindow:
         try:
             parse_hotkey(display)
         except ValueError as exc:
-            button = (
-                self.restart_capture_button
-                if self._capture_target == "restart"
-                else self.capture_button
-            )
+            buttons = {
+                "start": self.capture_button,
+                "pause": self.pause_capture_button,
+                "restart": self.restart_capture_button,
+            }
+            button = buttons.get(self._capture_target, self.capture_button)
             button.configure(text=str(exc))
             return "break"
         target_is_restart = self._capture_target == "restart"
+        target_is_pause = self._capture_target == "pause"
         if target_is_restart:
             self.restart_hotkey_var.set(display)
             button = self.restart_capture_button
             icon_name = "refresh"
+        elif target_is_pause:
+            self.pause_hotkey_var.set(display)
+            button = self.pause_capture_button
+            icon_name = "keyboard"
         else:
             self.hotkey_var.set(display)
             button = self.capture_button
@@ -1730,19 +1750,20 @@ class MainWindow:
         if not model:
             raise ValueError("模型名称不能为空。")
         hotkey = self.hotkey_var.get().strip()
+        pause_hotkey = self.pause_hotkey_var.get().strip()
         restart_hotkey = self.restart_hotkey_var.get().strip()
         if validate_hotkey:
             try:
                 parse_hotkey(hotkey)
+                parse_hotkey(pause_hotkey)
                 parse_hotkey(restart_hotkey)
-                parse_hotkey(self.config.pause_hotkey)
                 parse_hotkey(self.config.stop_hotkey)
             except ValueError as exc:
                 raise ValueError(f"快捷键无效：{exc}") from exc
             normalized = [
                 hotkey.casefold().replace(" ", ""),
+                pause_hotkey.casefold().replace(" ", ""),
                 restart_hotkey.casefold().replace(" ", ""),
-                self.config.pause_hotkey.casefold().replace(" ", ""),
                 self.config.stop_hotkey.casefold().replace(" ", ""),
             ]
             if len(set(normalized)) != len(normalized):
@@ -1751,6 +1772,7 @@ class MainWindow:
             self.config,
             task_folder=str(folder),
             hotkey=hotkey,
+            pause_hotkey=pause_hotkey,
             restart_hotkey=restart_hotkey,
             api_base_url=base_url.rstrip("/"),
             model=model,
@@ -1773,7 +1795,11 @@ class MainWindow:
         except Exception as exc:
             self._sound_notice("error", f"设置保存失败：{exc}")
             return
-        old_hotkeys = (self.config.hotkey, self.config.restart_hotkey)
+        old_hotkeys = (
+            self.config.hotkey,
+            self.config.pause_hotkey,
+            self.config.restart_hotkey,
+        )
         self.config = config
         self.api_key_var.set("")
         self.key_status_var.set(
@@ -1788,11 +1814,19 @@ class MainWindow:
             text=self._display_hotkey(config.hotkey),
             image=self.icons.get("keyboard", TEXT, 17),
         )
+        self.pause_capture_button.configure(
+            text=self._display_hotkey(config.pause_hotkey),
+            image=self.icons.get("keyboard", TEXT, 17),
+        )
         self.restart_capture_button.configure(
             text=self._display_hotkey(config.restart_hotkey),
             image=self.icons.get("refresh", TEXT, 17),
         )
-        if (config.hotkey, config.restart_hotkey) != old_hotkeys:
+        if (
+            config.hotkey,
+            config.pause_hotkey,
+            config.restart_hotkey,
+        ) != old_hotkeys:
             hotkey_failed = False
             try:
                 self.hotkey_manager.stop()

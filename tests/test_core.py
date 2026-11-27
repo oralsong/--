@@ -11,6 +11,7 @@ import unittest
 import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from PIL import Image
@@ -94,6 +95,7 @@ from taskpilot.tasks import (
     scan_tasks,
     task_folder_signature,
 )
+from taskpilot.ui.main_window import MainWindow
 from taskpilot.wininput import (
     ScreenBounds,
     WindowsInput,
@@ -237,6 +239,49 @@ class HotkeyTests(unittest.TestCase):
         self.assertEqual(AppConfig().restart_hotkey, "Ctrl+Alt+R")
         loaded = AppConfig.from_dict({"hotkey": "Ctrl+Alt+F9"})
         self.assertEqual(loaded.restart_hotkey, "Ctrl+Alt+R")
+
+    def test_pause_hotkey_capture_updates_only_pause_binding(self) -> None:
+        class FakeVar:
+            def __init__(self, value: str) -> None:
+                self.value = value
+
+            def get(self) -> str:
+                return self.value
+
+            def set(self, value: str) -> None:
+                self.value = value
+
+        class FakeButton:
+            def __init__(self) -> None:
+                self.options: dict[str, object] = {}
+
+            def configure(self, **options: object) -> None:
+                self.options.update(options)
+
+        class FakeIcons:
+            def get(self, _name: str, _color: str, _size: int) -> str:
+                return "icon"
+
+        window = MainWindow.__new__(MainWindow)
+        window._capturing_hotkey = True
+        window._capture_target = "pause"
+        window._binding_id = None
+        window.hotkey_var = FakeVar("Ctrl+Alt+F9")
+        window.pause_hotkey_var = FakeVar("Ctrl+Alt+P")
+        window.restart_hotkey_var = FakeVar("Ctrl+Alt+R")
+        window.capture_button = FakeButton()
+        window.pause_capture_button = FakeButton()
+        window.restart_capture_button = FakeButton()
+        window.icons = FakeIcons()
+        event = SimpleNamespace(keysym="k", state=0x0004 | 0x0008)
+        result = window._capture_hotkey(event)
+        self.assertEqual(result, "break")
+        self.assertEqual(window.hotkey_var.get(), "Ctrl+Alt+F9")
+        self.assertEqual(window.pause_hotkey_var.get(), "Ctrl + Alt + K")
+        self.assertEqual(
+            window.restart_hotkey_var.get(),
+            "Ctrl+Alt+R",
+        )
 
 class PauseTests(unittest.TestCase):
     def test_plan_item_line_numbers_are_extracted(self) -> None:
