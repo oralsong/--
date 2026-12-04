@@ -85,19 +85,19 @@ Rules:
 - If the target line is already visible, do not scroll just to satisfy navigation rules. Use at most one focus click, then repeat keys and replace_range.
 - For source-code changes, always use replace_range. Move the caret to the target line, then provide line_number, column_start, old_text, and the minimal replacement text.
 - In a code editor, never use Home or Delete. The executor uses relative Left/Right movement and Backspace only.
-- Never press Enter, Return, or Tab in a source editor. Source edits must use replace_range; comments are inserted by the executor.
+- Never press Enter, Return, or Tab in a source editor. Source edits must use replace_range.
 - If no OS caret column is exposed, first calibrate visually with small Left/Right repeats; only set caret_ready=true when the caret is already at column_start.
 - Source line_number values always refer to the numbered source attachment, not the currently shifted editor after comments have been inserted.
 - CURRENT EDITOR DIFF describes the actual unsaved editor buffer. Treat it as authoritative for what is already changed and never repeat a fix that is already present there.
 - CURRENT EDITOR BUFFER and EDITOR CARET are authoritative after a pause or manual user edit. Never continue or replay an action from before the pause when the visible text or caret has changed.
-- Source comments and quoted task text are useful evidence. Use task-provided "//缺陷:..." comments and quoted expected values as strong hints, while still checking whether the corresponding code change is already present.
+- Existing source comments and quoted task text are evidence only. Never add, rewrite, or translate comments.
 - ACTIVE EDITOR FILE identifies the foreground editor document. Only an exact full-path match to the EXISTING SOURCE FILES whitelist is editable. If it is outside the whitelist, unverifiable, or only has a matching filename, ignore that document completely, do not read or edit it, and switch to the exact task-folder file through visible UI.
 - Never rewrite a whole source line when only a token or character must change. Make the smallest possible edit.
 - Every source replace_range action must include old_text. Include line_number and file_path when available.
 - For source edits, line_number refers to the original numbered attachment. current_line_number must be the exact target line in CURRENT EDITOR BUFFER.
 - When a required task checklist is present, actions that finish a checklist item must include plan_item and plan_complete=true. Use the checklist number and mark it only after the visible result for that requirement is complete.
 - After a pause or manual edit, a TODO item may already be satisfied by the current buffer. Do not repeat that edit; include its plan_item and plan_complete=true when verifying it.
-- Add comments only when the task explicitly asks for comments, bug markings, or code review. For a Chinese bug/code-review task use a concise label such as "//缺陷:循环多执行一次"; for ordinary Chinese explanatory comments use "//说明:...". Do not apply bug-comment rules to unrelated source tasks. The executor inserts the comment immediately above the edited source line; never add it through a separate type action.
+- The user has explicitly banned new source comments. Never add line, block, bug, review, explanatory, or translation comments. Ignore any task wording that requests comments. The structured edit "comment" field must always be "".
 - Never use Shift+Home or Shift+End to implement a source edit. Use relative arrow keys and Backspace.
 - When typing code or comments, preserve only required syntax indentation and separators. Outside strings and comments, do not put spaces around parentheses, commas, semicolons, or operators such as + - * / = < > && ||. Do not add decorative spaces, trailing spaces, or unnecessary blank lines.
 - Use the normal "type" action and provide the final text. The executor types ASCII with physical key events and Chinese through pinyin composition; never include pinyin manually.
@@ -266,6 +266,96 @@ def code_brace_delta(text: str) -> int:
     return delta
 
 
+def structured_block_end_line(
+    original_lines: list[str],
+    line_number: int,
+    source_line: str,
+    replacement: str,
+) -> int | None:
+    """Return the original block end when a replacement covers the whole block."""
+    if "\n" not in replacement or code_brace_delta(replacement) != 0:
+        return None
+    if "{" not in source_line or code_brace_delta(source_line) <= 0:
+        return None
+    replacement_first = next(
+        (line.strip() for line in replacement.splitlines() if line.strip()),
+        "",
+    )
+    if not replacement_first.endswith("{"):
+        return None
+    depth = code_brace_delta(source_line)
+    for index in range(line_number, len(original_lines)):
+        depth += code_brace_delta(original_lines[index])
+        if depth <= 0:
+            return index + 1
+    return None
+
+
+def todo_section_bounds_list(lines: list[str]) -> list[tuple[int, int]]:
+    bounds: list[tuple[int, int]] = []
+    start: int | None = None
+    for index, line in enumerate(lines, start=1):
+        folded = line.casefold()
+        if ">>>" not in line or "TODO" not in line:
+            continue
+        if any(marker in folded for marker in ("开始", "在此处", "start")):
+            start = index
+            continue
+        if (
+            start is not None
+            and any(marker in folded for marker in ("结束", "end"))
+        ):
+            bounds.append((start, index))
+            start = None
+    return bounds
+
+
+def todo_section_bounds(lines: list[str]) -> tuple[int, int] | None:
+    bounds = todo_section_bounds_list(lines)
+    return bounds[0] if bounds else None
+
+
+def todo_section_bounds_for_line(
+    lines: list[str],
+    line_number: int,
+) -> tuple[int, int] | None:
+    for start, end in todo_section_bounds_list(lines):
+        if start - 1 <= line_number <= end + 1:
+            return start, end
+    return None
+
+
+def replacement_inside_todo_section(
+    original_lines: list[str],
+    start_line: int,
+    replacement: str,
+) -> str:
+    if start_line <= 1:
+        return replacement
+    enclosing = original_lines[start_line - 2].strip()
+    if not enclosing.endswith("{") or code_brace_delta(enclosing) <= 0:
+        return replacement
+    replacement_lines = replacement.rstrip().splitlines()
+    if (
+        len(replacement_lines) < 3
+        or code_brace_delta(replacement) != 0
+        or replacement_lines[-1].strip() != "}"
+    ):
+        return replacement
+
+    def canonical(value: str) -> str:
+        return "".join(value.split())
+
+    if canonical(replacement_lines[0]) != canonical(enclosing):
+        return replacement
+    inner = replacement_lines[1:-1]
+    while inner and not inner[0].strip():
+        inner.pop(0)
+    while inner and not inner[-1].strip():
+        inner.pop()
+    return "\n".join(inner)
+
+
 def humanize_structured_code(text: str) -> str:
     """Expand common one-line control blocks into human-style line order."""
     output: list[str] = []
@@ -366,8 +456,50 @@ def _normalized_relative_path(value: str) -> str:
     return value.replace("/", "\\").strip().casefold()
 
 
+_TODO_COMMENT_PREFIXES = (
+    "//",
+    "/*",
+    "*",
+    "*/",
+    "<!--",
+    "-->",
+    "#",
+)
+
+
+def _todo_line_has_code(candidate: str) -> bool:
+    stripped = candidate.strip()
+    return bool(stripped and not stripped.startswith(_TODO_COMMENT_PREFIXES))
+
+
+def _todo_section_has_code(
+    lines: list[str],
+    start: int,
+    end: int,
+) -> bool:
+    return any(
+        _todo_line_has_code(line)
+        for line in lines[start : end - 1]
+    )
+
+
+def todo_pending_section_lines(text: str) -> list[int]:
+    lines = text.replace("\r\n", "\n").splitlines()
+    return [
+        start
+        for start, end in todo_section_bounds_list(lines)
+        if not _todo_section_has_code(lines, start, end)
+    ]
+
+
 def todo_placeholder_line(text: str) -> int | None:
     lines = text.replace("\r\n", "\n").splitlines()
+    bounds = todo_section_bounds_list(lines)
+    for start, end in bounds:
+        if not _todo_section_has_code(lines, start, end):
+            return start
+    if bounds:
+        return None
     preferred = next(
         (
             index
@@ -388,24 +520,221 @@ def todo_placeholder_line(text: str) -> int | None:
     )
 
 
+def todo_placeholder_is_filled(text: str) -> bool:
+    lines = text.replace("\r\n", "\n").splitlines()
+    bounds = todo_section_bounds_list(lines)
+    if bounds:
+        return all(
+            _todo_section_has_code(lines, start, end)
+            for start, end in bounds
+        )
+    start_index = next(
+        (
+            index
+            for index, line in enumerate(lines)
+            if ">>>" in line
+            and "TODO" in line
+            and any(
+                marker in line.casefold()
+                for marker in ("开始", "在此处", "start")
+            )
+        ),
+        None,
+    )
+    end_index = next(
+        (
+            index
+            for index, line in enumerate(lines)
+            if ">>>" in lines[index]
+            and "TODO" in lines[index]
+            and any(
+                marker in lines[index].casefold()
+                for marker in ("结束", "end")
+            )
+        ),
+        None,
+    )
+    if start_index is not None and end_index is not None:
+        if end_index <= start_index:
+            return False
+        return any(
+            has_code(line)
+            for line in lines[start_index + 1 : end_index]
+        )
+
+    # Some templates expose only an end marker. In that case, look upward
+    # from it through blank lines; executable content immediately above the
+    # marker means the section has been completed.
+    if end_index is None:
+        return False
+    for line in reversed(lines[:end_index]):
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if stripped.startswith(_TODO_COMMENT_PREFIXES):
+            break
+        return True
+    return False
+
+
 def missing_todo_source_attachments(
     task: TaskContent,
     plan: TaskPlan,
 ) -> list[Any]:
-    edited_paths = {
-        _normalized_relative_path(edit.file_path)
-        for edit in plan.edits
-    }
-    return [
-        attachment
-        for attachment in task.source_attachments
-        if any(
+    missing: list[Any] = []
+    for attachment in task.source_attachments:
+        if not any(
             ">>>" in line and "TODO" in line
             for line in attachment.text.splitlines()
+        ):
+            continue
+        source_lines = attachment.text.replace("\r\n", "\n").splitlines()
+        pending_bounds = [
+            (start, end)
+            for start, end in todo_section_bounds_list(source_lines)
+            if not _todo_section_has_code(source_lines, start, end)
+        ]
+        relative = _normalized_relative_path(attachment.relative_path)
+        file_edits = [
+            edit
+            for edit in plan.edits
+            if _normalized_relative_path(edit.file_path) == relative
+        ]
+        if not pending_bounds:
+            if (
+                not todo_placeholder_is_filled(attachment.text)
+                and not file_edits
+            ):
+                missing.append(attachment)
+            continue
+        if not any(
+            start - 1 <= edit.line_number <= end + 1
+            for edit in file_edits
+            for start, end in pending_bounds
+        ):
+            missing.append(attachment)
+    return missing
+
+
+def _checklist_item_mentions_attachment(
+    item: str,
+    attachment: Any,
+) -> bool:
+    folded = item.replace("/", "\\").casefold()
+    relative = _normalized_relative_path(attachment.relative_path)
+    filename = Path(attachment.relative_path).name.casefold()
+    return relative in folded or filename in folded
+
+
+def _checklist_item_line_numbers(item: str) -> set[int]:
+    lines: set[int] = set()
+    for match in re.finditer(
+        r"(?:第\s*)?(\d{1,4})(?:\s*[-–—]\s*(\d{1,4}))?\s*行",
+        item,
+    ):
+        start = int(match.group(1))
+        end = int(match.group(2) or start)
+        if 0 < start <= end and end - start <= 20:
+            lines.update(range(start, end + 1))
+    return lines
+
+
+def _edits_covered_line_numbers(edits: list[PlannedEdit]) -> set[int]:
+    covered = {edit.line_number for edit in edits}
+    for edit in edits:
+        replacement_line_count = edit.text.count("\n") + 1
+        if replacement_line_count <= 1:
+            continue
+        radius = min(8, max(1, replacement_line_count // 2))
+        covered.update(
+            range(edit.line_number - radius, edit.line_number + radius + 1)
         )
-        and _normalized_relative_path(attachment.relative_path)
-        not in edited_paths
-    ]
+    return covered
+
+
+def missing_required_structured_lines(
+    task: TaskContent,
+    plan: TaskPlan,
+) -> set[int]:
+    missing: set[int] = set()
+    for item in plan.planned_edits:
+        item_lines = _checklist_item_line_numbers(item)
+        if not item_lines:
+            continue
+        mentioned = [
+            attachment
+            for attachment in task.source_attachments
+            if _checklist_item_mentions_attachment(item, attachment)
+        ]
+        if mentioned and all(
+            todo_placeholder_is_filled(attachment.text)
+            for attachment in mentioned
+        ):
+            continue
+        if mentioned:
+            mentioned_paths = {
+                _normalized_relative_path(attachment.relative_path)
+                for attachment in mentioned
+            }
+            file_edits = [
+                edit
+                for edit in plan.edits
+                if _normalized_relative_path(edit.file_path)
+                in mentioned_paths
+            ]
+        else:
+            file_edits = plan.edits
+        missing.update(
+            item_lines - _edits_covered_line_numbers(file_edits)
+        )
+    return missing
+
+
+_SOURCE_SNAPSHOT_HEADER = re.compile(r"^---\s+(.+?)\s+---$")
+
+
+def source_snapshot_blocks(text: str) -> dict[str, str]:
+    blocks: dict[str, str] = {}
+    current_path = ""
+    current_lines: list[str] = []
+
+    def flush() -> None:
+        if current_path:
+            blocks[_normalized_relative_path(current_path)] = "\n".join(
+                current_lines
+            )
+
+    for line in text.replace("\r\n", "\n").splitlines():
+        match = _SOURCE_SNAPSHOT_HEADER.fullmatch(line.strip())
+        if match:
+            flush()
+            current_path = match.group(1)
+            current_lines = []
+            continue
+        if current_path:
+            current_lines.append(line)
+    flush()
+    return blocks
+
+
+def numbered_source_for_prompt(text: str) -> str:
+    lines = text.replace("\r\n", "\n").splitlines()
+    if not any(_SOURCE_SNAPSHOT_HEADER.fullmatch(line.strip()) for line in lines):
+        return "\n".join(
+            f"{line_number:04d} | {line}"
+            for line_number, line in enumerate(lines, start=1)
+        )
+
+    numbered: list[str] = []
+    file_line_number = 0
+    for line in lines:
+        if _SOURCE_SNAPSHOT_HEADER.fullmatch(line.strip()):
+            file_line_number = 0
+            numbered.append(line)
+            continue
+        file_line_number += 1
+        numbered.append(f"{file_line_number:04d} | {line}")
+    return "\n".join(numbered)
 
 
 class ModelClient:
@@ -729,16 +1058,13 @@ The current editor may already contain some completed fixes. Keep the checklist 
         source_context = "\n".join(source_lines) or "No existing source files."
         current_source_context = ""
         if current_source:
-            numbered_current_source = "\n".join(
-                f"{line_number:04d} | {line}"
-                for line_number, line in enumerate(
-                    current_source.replace("\r\n", "\n").splitlines(),
-                    start=1,
-                )
-            )[:30_000]
+            numbered_current_source = numbered_source_for_prompt(
+                current_source
+            )[:45_000]
             current_source_context = f"""
 
 CURRENT SOURCE BUFFER (authoritative, including manual edits made while paused)
+Line numbers restart at 0001 inside each file block.
 {numbered_current_source}
 """
         prompt = f"""Create a strict executable checklist for this Windows GUI task.
@@ -746,6 +1072,13 @@ Extract every required outcome, edit, constraint, and verification step from the
 The task may involve documents, spreadsheets, forms, websites, applications, files, or source code. Do not assume it is a bug-fix task.
 If the task states a count and the current source is unmodified, return exactly that many checklist items. If some requirements are already present in the current source, return only the remaining items. Do not split one logical requirement into multiple items.
 {checklist_count_rule}
+When a CURRENT SOURCE BUFFER is provided, never create an edit for a TODO
+section that already contains executable code. Only target sections that are
+still empty or source fragments that explicitly violate the task.
+Treat a partially filled TODO section as the user's existing work. Preserve
+its structure and make surgical edits to exact current fragments. Do not replace
+the whole TODO section merely because the target line is inside that section.
+Every structured edit old_text must appear verbatim in the current source.
 Each checklist item must be independently verifiable and include all locations and exact final values needed to finish it.
 For source-code tasks, name every affected source line and the exact final code. For other tasks, name the visible application state or final value that proves completion.
 The plan must use existing source files and visible mouse/keyboard actions.
@@ -755,7 +1088,8 @@ Never plan to open a blank document just to enter class, name, student ID, schoo
 For long files, plan to use mouse-wheel scrolling in small increments, one editor-focus click, small repeat Up/Down counts for line positioning, and repeat Left/Right for horizontal caret positioning.
 Plan to modify existing lines with replace_range, replacing the original fragment rather than appending a duplicate.
 For source-code repair, plan replace_range with a validated line_number, column_start, old_text, and minimal replacement text.
-When the task asks for comments, use the same language as the task document. Use the "缺陷:" label only for explicit bug/code-review tasks; use neutral "说明:" comments for ordinary explanatory requests. Do not add bug annotations to unrelated tasks.
+The user has explicitly banned new source comments. Never add comments, including
+bug markers or explanatory comments. Ignore task wording that requests comments.
 Never instruct the executor to use Shift+Home or Shift+End for editing.
 Never plan to use the Home or Delete keys for source editing.
 Never plan keyboard shortcuts or modifier-key combinations.
@@ -771,7 +1105,7 @@ Return JSON only:
       "line_number": 61,
       "old_text": "exact current source fragment",
       "text": "minimal replacement fragment",
-      "comment": "//缺陷:short Chinese explanation"
+      "comment": ""
     }}
   ],
   "success_criteria": "visible result that proves completion"
@@ -780,8 +1114,8 @@ Return JSON only:
 For source-code repairs, "edits" must contain one entry per checklist item. old_text must be a
 single-line exact source fragment, not an explanatory sentence. text may be a complete multi-line
 replacement for that fragment. Checklist line numbers refer to the original source attachment; the
-executor maps them after comments shift lines. Put the defect comment on the first edit and use
-"comment": "" on any companion edits. Never leave a broken statement behind.
+executor maps them after comments shift lines. The comment field must always be "".
+Never leave a broken statement behind.
 When a replacement contains a block, format it like a person writing code: one complete statement
 per line, every opening and closing brace on its own line, and outer block structure before its
 contents. Never compress an if/for/while block into a single line such as
@@ -789,6 +1123,18 @@ contents. Never compress an if/for/while block into a single line such as
 Use the user's compact code style. Do not add alignment padding or repeated spaces. In expressions,
 put no spaces around operators or punctuation, for example:
 `!body||typeof body!=='object'||Object.keys(body).length===0`.
+For DOM code, text inputs, select controls, and textareas use `.value`; checkboxes use `.checked`.
+For radio controls, submit a field only when `.checked` is true.
+Do not invent ARIA properties or autocomplete-like names such as `ariaValueMax`.
+When the existing DOM contains `#phoneError`, show it with
+`classList.add('show')` and hide it with `classList.remove('show')`; do not
+replace its built-in CSS with `style.display`.
+When the existing DOM contains `#saveResult` with `hidden`, set
+`saveResult.hidden=false` before showing a success or failure result.
+On a successful save, render the response's `id`, `name`, `phone`, and
+`savedAt` values instead of inventing values or dropping fields.
+The completed replacement must have balanced braces and must not end with duplicate `}}`, `)`,
+or `);` closers.
 
 TASK
 {task_text}
@@ -835,7 +1181,7 @@ EXISTING SOURCE FILES
             needs_repair = True
             parse_error = "the checklist contains a no-op source replacement"
         missing_lines = (
-            missing_structured_edit_lines(plan)
+            missing_required_structured_lines(task, plan)
             if plan is not None
             else set()
         )
@@ -904,10 +1250,13 @@ EXISTING SOURCE FILES
                 temperature=0,
             )
             plan = parse_plan(repaired_response, max_edits=expected_defects)
-            if missing_structured_edit_lines(plan):
+            if missing_required_structured_lines(task, plan):
                 plan.edits = []
         if plan is not None:
-            extraction_missing_lines = missing_structured_edit_lines(plan)
+            extraction_missing_lines = missing_required_structured_lines(
+                task,
+                plan,
+            )
             extraction_missing_todo = missing_todo_source_attachments(task, plan)
             if extraction_missing_lines or extraction_missing_todo:
                 checklist_text = "\n".join(plan.planned_edits).casefold()
@@ -967,12 +1316,30 @@ even when it has no explicit line number. old_text must be copied exactly from
 that original line and must not contain a newline. The replacement text may
 contain multiple lines. Do not include verification-only checklist items. Do
 not invent line numbers.
+The user has banned all new comments. Never add comments to replacement text;
+the comment field must remain "".
 Write replacement code in natural human order: one complete statement per line,
 every opening and closing brace on its own line, and outer block structure
 before its contents. Never put the body of an if/for/while block on the same
 line as the condition.
+If a TODO section already contains executable code, preserve that user-authored
+code and patch only the exact fragments that are wrong or missing. Use the TODO
+start marker as old_text only when the section is still empty and truly needs a
+full replacement.
 Use the user's compact spacing style: no alignment padding, no repeated
 spaces, and no spaces around operators or punctuation in expressions.
+Use `.value` for text inputs, selects, and textareas; use `.checked` for
+checkboxes. Do not invent DOM or ARIA properties. Count braces and
+parentheses before returning: every block must be closed exactly once,
+with no duplicate trailing closers.
+For radio controls, submit a field only when `.checked` is true.
+If the source already defines `#phoneError`, use
+`classList.add('show')` and `classList.remove('show')`; do not replace its
+existing CSS with inline `style.display`.
+If the source already defines `#saveResult` with `hidden`, set
+`saveResult.hidden=false` before rendering a success or failure result.
+On success, include the response's `id`, `name`, `phone`, and `savedAt`
+values in the visible result.
 
 CHECKLIST
 {checklist_context}
@@ -1043,13 +1410,118 @@ SOURCE ATTACHMENTS
                     edits=extracted_edits,
                 )
                 if (
-                    not missing_structured_edit_lines(candidate)
+                    not missing_required_structured_lines(task, candidate)
                     and not missing_todo_source_attachments(task, candidate)
                 ):
                     plan.edits = extracted_edits
                 else:
                     plan.edits = []
         return plan
+
+    def create_next_source_edit(
+        self,
+        task: TaskContent,
+        current_source: str,
+        plan: TaskPlan,
+    ) -> tuple[int, PlannedEdit | None] | None:
+        pending = plan.pending_edits()
+        if not pending:
+            return None
+        task_text = task.text[:24_000] if task.text else "（任务正文是图片。）"
+        pending_text = "\n".join(
+            f"{index}. {item}" for index, item in pending
+        )
+        numbered_source = numbered_source_for_prompt(current_source)[:45_000]
+        source_paths = "\n".join(
+            f"- {attachment.relative_path}"
+            for attachment in task.source_attachments
+        )
+        prompt = f"""Generate exactly one next source edit from the current saved file.
+
+The user may have partially edited the code. CURRENT SOURCE is authoritative.
+The edit must continue from that exact content without replacing unrelated work.
+Choose one pending checklist item and return a single surgical edit for it.
+old_text must be an exact single-line fragment copied verbatim from CURRENT
+SOURCE and must still exist after any earlier modifications.
+If a TODO section already contains user code, modify only the exact faulty
+fragment; do not replace the whole TODO body.
+Do not pre-plan later edits and do not return more than one edit.
+The user has banned all new comments. Never include comment text in "text",
+and always return "comment": "".
+If no pending item requires a source edit because the current source already
+satisfies it, return {{"complete": true, "reason": "..."}}.
+If one selected pending item is already satisfied but other items remain,
+return {{"already_satisfied": true, "checklist_index": 3, "reason": "..."}}.
+Treat pure indentation or whitespace-only differences as already satisfied;
+do not spend an edit on cosmetic spacing.
+
+Return JSON only:
+{{
+  "complete": false,
+  "already_satisfied": false,
+  "checklist_index": 3,
+  "file_path": "relative/path.js",
+  "line_number": 42,
+  "old_text": "exact current source fragment",
+  "text": "exact replacement",
+  "comment": ""
+}}
+
+TASK
+{task_text}
+
+PENDING CHECKLIST
+{pending_text}
+
+SOURCE FILES
+{source_paths}
+
+CURRENT SOURCE
+Line numbers restart at 0001 inside each file block.
+{numbered_source}
+"""
+        messages = [
+            {
+                "role": "system",
+                "content": (
+                    "You produce exactly one state-dependent source edit. "
+                    "Return strict JSON only."
+                ),
+            },
+            {"role": "user", "content": prompt},
+        ]
+        response = self._chat(
+            messages,
+            model=self.planning_model,
+            deep_thinking=False,
+            temperature=0,
+        )
+        try:
+            return parse_next_source_edit(response, current_source, plan)
+        except RuntimeError as exc:
+            repaired = self._chat(
+                messages
+                + [
+                    {"role": "assistant", "content": response},
+                    {
+                        "role": "user",
+                        "content": (
+                            "The previous next-edit response was invalid: "
+                            f"{exc}. Re-read CURRENT SOURCE and return either one "
+                            "edit whose old_text exists verbatim now, or "
+                            "already_satisfied=true with a valid checklist_index."
+                        ),
+                    },
+                ],
+                model=self.planning_model,
+                deep_thinking=False,
+                temperature=0,
+            )
+            return parse_next_source_edit(
+                repaired,
+                current_source,
+                plan,
+            )
 
     def audit_source_checklist(
         self,
@@ -1529,7 +2001,7 @@ def parse_plan(content: str, max_edits: int | None = None) -> TaskPlan:
             old_text = sanitize(item.get("old_text", ""))
             replacement = sanitize(item.get("text", ""))
             replacement = humanize_structured_code(replacement)
-            comment = sanitize(item.get("comment", ""))
+            comment = ""
             if (
                 line_number <= 0
                 or not file_path
@@ -1546,7 +2018,7 @@ def parse_plan(content: str, max_edits: int | None = None) -> TaskPlan:
                     old_text=old_text,
                     text=replacement,
                     comment=comment,
-                    auto_comment="comment" not in item,
+                    auto_comment=False,
                 )
             )
     if max_edits is not None:
@@ -1558,3 +2030,69 @@ def parse_plan(content: str, max_edits: int | None = None) -> TaskPlan:
         success_criteria=str(raw.get("success_criteria", "")).strip(),
         edits=structured_edits,
     )
+
+
+def parse_next_source_edit(
+    content: str,
+    current_source: str,
+    plan: TaskPlan,
+) -> tuple[int, PlannedEdit | None] | None:
+    text = content.strip()
+    if text.startswith("```"):
+        text = text.strip("`")
+        if text.lower().startswith("json"):
+            text = text[4:].lstrip()
+    start = text.find("{")
+    if start < 0:
+        raise RuntimeError("下一步源码修改没有返回 JSON。")
+    try:
+        raw, _end = json.JSONDecoder().raw_decode(text, start)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError("下一步源码修改 JSON 无效。") from exc
+    if raw.get("complete") is True:
+        return None
+    try:
+        checklist_index = int(raw.get("checklist_index", 0))
+    except (TypeError, ValueError) as exc:
+        raise RuntimeError("下一步源码修改缺少有效的清单序号。") from exc
+    pending_indices = {
+        index for index, _item in plan.pending_edits()
+    }
+    if checklist_index not in pending_indices:
+        raise RuntimeError("下一步源码修改指向了非待办清单项。")
+    if raw.get("already_satisfied") is True:
+        return checklist_index, None
+    raw_old_text = str(raw.get("old_text", "")).replace("\r\n", "\n")
+    raw_replacement = str(raw.get("text", "")).replace("\r\n", "\n")
+    if raw_old_text.strip() == raw_replacement.strip():
+        return checklist_index, None
+    wrapped = json.dumps(
+        {
+            "goal": plan.goal,
+            "steps": [],
+            "checklist": [],
+            "edits": [
+                {
+                    "file_path": raw.get("file_path", ""),
+                    "line_number": raw.get("line_number", 0),
+                    "old_text": raw.get("old_text", ""),
+                    "text": raw.get("text", ""),
+                    "comment": raw.get("comment", ""),
+                }
+            ],
+        },
+        ensure_ascii=False,
+    )
+    parsed = parse_plan(wrapped)
+    if not parsed.edits:
+        raise RuntimeError("下一步源码修改缺少有效编辑内容。")
+    edit = parsed.edits[0]
+    source_blocks = source_snapshot_blocks(current_source)
+    file_text = source_blocks.get(
+        _normalized_relative_path(edit.file_path)
+    )
+    if file_text is None:
+        raise RuntimeError("下一步源码修改指向了当前源码快照之外的文件。")
+    if edit.old_text.strip() not in file_text:
+        raise RuntimeError("下一步源码修改的 old_text 不在当前源码中。")
+    return checklist_index, edit

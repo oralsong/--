@@ -39,6 +39,7 @@ from ..tasks import (
 )
 from ..wininput import parse_hotkey
 from .icons import IconFactory, icon_image
+from .run_indicator import RunStatusIndicator
 from .theme import (
     ACCENT,
     ACCENT_SOFT,
@@ -121,6 +122,7 @@ class MainWindow:
         self._paused = False
         self._blocked_for_user = False
         self._compact_layout: bool | None = None
+        self._run_indicator: RunStatusIndicator | None = None
 
         self._configure_window()
         apply_theme(self.root)
@@ -131,6 +133,7 @@ class MainWindow:
         self._build_home_page()
         self._build_tasks_page()
         self._build_settings_page()
+        self._create_run_indicator()
         self._show_page("home")
         self._refresh_tasks()
         self._apply_responsive_layout()
@@ -151,6 +154,21 @@ class MainWindow:
         y = max(20, (screen_height - height) // 2)
         self.root.geometry(f"{width}x{height}+{x}+{y}")
         self.root.minsize(720, 460)
+
+    def _create_run_indicator(self) -> None:
+        try:
+            self._run_indicator = RunStatusIndicator(
+                self.root,
+                on_click=self._restore_window,
+            )
+            self._run_indicator.set_running(False)
+        except Exception as exc:
+            self._run_indicator = None
+            self._append_log(f"运行状态标识创建失败：{exc}")
+
+    def _update_run_indicator(self, running: bool) -> None:
+        if self._run_indicator is not None:
+            self._run_indicator.set_running(running)
 
     def _on_window_configure(self, event: tk.Event) -> None:
         if event.widget is self.root:
@@ -1250,6 +1268,7 @@ class MainWindow:
     def _stop_task(self) -> None:
         if self._job and self._running:
             self._job.stop()
+            self._update_run_indicator(False)
             self._set_status("正在停止任务…", "warning")
             self.stop_button.configure(state=tk.DISABLED)
             play_info_sound()
@@ -1273,6 +1292,7 @@ class MainWindow:
         self._pause_pending = False
         self._paused = bool(pause_result)
         if self._paused:
+            self._update_run_indicator(False)
             self.pause_button.configure(
                 text="继续",
                 image=self.icons.get("play", TEXT, 17),
@@ -1284,6 +1304,7 @@ class MainWindow:
             self._append_log(f"任务已暂停；再按 {hotkey} 继续当前任务。")
             play_pause_sound()
         else:
+            self._update_run_indicator(True)
             self._blocked_for_user = False
             if was_blocked and self._tray_available:
                 self.root.withdraw()
@@ -1319,6 +1340,7 @@ class MainWindow:
                 text="暂停",
                 image=self.icons.get("pause", TEXT, 17),
             )
+        self._update_run_indicator(running and not self._paused)
 
     def _style_start_button(self, enabled: bool) -> None:
         self.start_button.configure(
@@ -1421,6 +1443,7 @@ class MainWindow:
         elif event.kind == "needs_user":
             self._blocked_for_user = True
             self._paused = True
+            self._update_run_indicator(False)
             self.pause_button.configure(
                 text="继续",
                 image=self.icons.get("play", TEXT, 17),
@@ -1434,6 +1457,7 @@ class MainWindow:
         elif event.kind == "paused":
             self._paused = True
             self._pause_pending = False
+            self._update_run_indicator(False)
             self.pause_button.configure(
                 text="继续",
                 image=self.icons.get("play", TEXT, 17),
@@ -1951,6 +1975,8 @@ class MainWindow:
         self._set_status("TaskPilot 正在后台运行。", "ready")
 
     def _restore_window(self) -> None:
+        if self._run_indicator is not None:
+            self._run_indicator.bring_to_front()
         if self.root.state() == "iconic":
             self.root.state("normal")
         self.root.deiconify()
@@ -1975,6 +2001,9 @@ class MainWindow:
                 self._tray_icon.stop()
             except Exception:
                 pass
+        if self._run_indicator is not None:
+            self._run_indicator.destroy()
+            self._run_indicator = None
         self.root.destroy()
 
     def _on_close(self) -> None:

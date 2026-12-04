@@ -227,11 +227,23 @@ class TaskContent:
 
     @property
     def source_attachments(self) -> list[AttachmentFile]:
-        return [
-            attachment
-            for attachment in self.attachments
-            if attachment.suffix in SOURCE_CODE_EXTENSIONS
-        ]
+        refreshable: list[AttachmentFile] = []
+        folder = self.task.path.parent
+        for attachment in self.attachments:
+            if attachment.suffix not in SOURCE_CODE_EXTENSIONS:
+                continue
+            try:
+                text = read_text_file(folder / attachment.relative_path)
+            except OSError:
+                text = attachment.text
+            refreshable.append(
+                AttachmentFile(
+                    relative_path=attachment.relative_path,
+                    size=attachment.size,
+                    text=text,
+                )
+            )
+        return refreshable
 
 
 def read_text_file(path: Path) -> str:

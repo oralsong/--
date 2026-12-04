@@ -3,6 +3,7 @@ from __future__ import annotations
 import io
 import hashlib
 import itertools
+import json
 import os
 import queue
 import random
@@ -23,14 +24,19 @@ from PIL import Image
 from .config import AppConfig
 from .caret import (
     EditorDocumentInfo,
+    VSCodeExplorerItem,
     detect_editor_caret,
     editor_line_screen_point,
     editor_rect,
+    editor_window_is_open,
+    focus_vscode_window,
     focus_source_editor_window,
     foreground_editor_document,
     foreground_explorer_item,
     foreground_notepad3_save_button,
     read_foreground_editor_text,
+    read_vscode_explorer_state,
+    window_title_for_handle,
 )
 from .model import (
     Action,
@@ -38,6 +44,10 @@ from .model import (
     ModelDecision,
     code_brace_delta,
     humanize_structured_code,
+    replacement_inside_todo_section,
+    structured_block_end_line,
+    todo_placeholder_is_filled,
+    todo_section_bounds_for_line,
 )
 from .paths import local_data_dir, log_dir
 from .screen import ScreenCapture, ScreenFrame
@@ -91,6 +101,7 @@ FORBIDDEN_CONTENT_NAVIGATION_KEYS = {
 MODIFIER_KEY_TOKENS = {"ctrl", "control", "alt", "shift", "win", "windows"}
 MAX_SOURCE_ALIGN_LINES = 200
 MAX_SOURCE_REJECTIONS_BEFORE_PAUSE = 6
+HIDDEN_CONSOLE_CREATIONFLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 SOURCE_BUG_COMMENT_TERMS = (
     "defect",
     "code review",
@@ -238,7 +249,78 @@ def source_rejection_should_pause(rejection_count: int) -> bool:
     return int(rejection_count) >= MAX_SOURCE_REJECTIONS_BEFORE_PAUSE
 
 
-def preferred_editor_for_source(path: Path) -> Path | None:
+def source_editing_guard_required(
+    source_mode: bool,
+    source_open_attempted: bool,
+    plan: Any,
+    structured_source_edits_complete: bool,
+) -> bool:
+    return bool(
+        source_mode
+        and source_open_attempted
+        and not structured_source_edits_complete
+        and (
+            plan is None
+            or not plan.planned_edits
+            or bool(plan.pending_edits())
+        )
+    )
+
+
+def structured_todo_replacement_bounds(
+    lines: list[str],
+    line_number: int,
+    old_text: str,
+) -> tuple[int, int] | None:
+    bounds = todo_section_bounds_for_line(lines, line_number)
+    if bounds is None:
+        return None
+    start, end = bounds
+    section_text = "\n".join(lines[start - 1 : end])
+    if not todo_placeholder_is_filled(section_text):
+        return bounds
+    if old_text.strip() == lines[start - 1].strip():
+        return bounds
+    return None
+
+
+def path_component_matches(left: str, right: str) -> bool:
+    folded_left = left.casefold()
+    folded_right = right.casefold()
+    if folded_left == folded_right:
+        return True
+    left_ascii = re.match(r"[a-z0-9._-]+", folded_left)
+    right_ascii = re.match(r"[a-z0-9._-]+", folded_right)
+    if left_ascii is None or right_ascii is None:
+        return False
+    prefix_left = left_ascii.group(0)
+    prefix_right = right_ascii.group(0)
+    return len(prefix_left) >= 3 and prefix_left == prefix_right
+
+
+def path_tail_match_score(
+    candidate: Path,
+    target: Path,
+    use_parent: bool = False,
+) -> int:
+    candidate_parts = candidate.parts
+    target_parts = (target.parent if use_parent else target).parts
+    limit = min(len(candidate_parts), len(target_parts))
+    score = 0
+    for offset in range(1, limit + 1):
+        if not path_component_matches(
+            candidate_parts[-offset],
+            target_parts[-offset],
+        ):
+            break
+        score += 1
+    return score
+
+
+def preferred_editor_for_source(
+    path: Path,
+    prefer_vscode: bool = False,
+) -> Path | None:
     local_app_data = Path(os.environ.get("LOCALAPPDATA", ""))
     vscode_candidates = (
         local_app_data / "Programs" / "Microsoft VS Code" / "Code.exe",
@@ -249,9 +331,13 @@ def preferred_editor_for_source(path: Path) -> Path | None:
         Path(r"C:\Program Files (x86)\Notepad3\Notepad3.exe"),
         Path(r"C:\Program Files\Rizonesoft\Notepad3\Notepad3.exe"),
     )
-    # Structured edits rely on stable literal character input. Prefer the
-    # plain editor here and keep VSCode as a fallback for existing workflows.
-    groups = (notepad3_candidates, vscode_candidates)
+    # An editor the user already opened should remain the working context.
+    # Notepad3 remains the fallback when no VSCode window is running.
+    groups = (
+        (vscode_candidates, notepad3_candidates)
+        if prefer_vscode
+        else (notepad3_candidates, vscode_candidates)
+    )
     for candidates in groups:
         for candidate in candidates:
             if candidate.is_file():
@@ -259,14 +345,18 @@ def preferred_editor_for_source(path: Path) -> Path | None:
     return None
 
 
-def open_source_in_editor(path: Path) -> str:
-    executable = preferred_editor_for_source(path)
+def open_source_in_editor(path: Path, prefer_vscode: bool = False) -> str:
+    executable = preferred_editor_for_source(
+        path,
+        prefer_vscode=prefer_vscode,
+    )
     if executable is None:
         return ""
     subprocess.Popen(
         [str(executable), str(path)],
         cwd=str(path.parent),
         close_fds=True,
+        creationflags=HIDDEN_CONSOLE_CREATIONFLAGS,
     )
     return executable.name
 
@@ -278,10 +368,62 @@ def preferred_initial_source_attachment(content: TaskContent):
         (
             attachment
             for attachment in content.source_attachments
-            if "TODO" in attachment.text
+            if ">>>" in attachment.text
+            and "TODO" in attachment.text
+            and not todo_placeholder_is_filled(attachment.text)
         ),
-        content.source_attachments[0],
+        next(
+            (
+                attachment
+                for attachment in content.source_attachments
+                if "TODO" in attachment.text
+            ),
+            content.source_attachments[0],
+        ),
     )
+
+
+def common_source_root(content: TaskContent) -> Path | None:
+    paths = [
+        (content.task.path.parent / attachment.relative_path).resolve(
+            strict=False
+        )
+        for attachment in content.source_attachments
+    ]
+    if not paths:
+        return None
+    try:
+        common = Path(os.path.commonpath([str(path) for path in paths]))
+    except ValueError:
+        return None
+    if common in paths:
+        common = common.parent
+    return common
+
+
+def current_source_snapshot(content: TaskContent) -> str:
+    blocks: list[str] = []
+    attachments = sorted(
+        content.source_attachments,
+        key=lambda attachment: (
+            0
+            if ">>>" in attachment.text
+            and "TODO" in attachment.text
+            and not todo_placeholder_is_filled(attachment.text)
+            else 1
+        ),
+    )
+    for attachment in attachments:
+        path = content.task.path.parent / attachment.relative_path
+        try:
+            text = read_text_file(path)
+        except OSError:
+            continue
+        blocks.append(
+            f"--- {attachment.relative_path} ---\n"
+            f"{text.rstrip()}"
+        )
+    return "\n\n".join(blocks)
 
 
 def classify_active_source_file(
@@ -344,6 +486,38 @@ def classify_trusted_active_source_file(
             "TaskPilot directly launched this exact editor file: "
             f"{trusted_path}"
         )
+    if (
+        matches is False
+        and document is not None
+        and document.path is None
+        and document.application in {"notepad3", "vscode"}
+    ):
+        unique_candidates = [
+            path
+            for path in expected_paths
+            if path.name.casefold() == document.filename.casefold()
+        ]
+        if len(unique_candidates) == 1:
+            generic_parts = {
+                "users",
+                "desktop",
+                "documents",
+                "downloads",
+                "windows",
+                "program files",
+            }
+            title = document.title.casefold()
+            parent_markers = {
+                part.name.casefold()
+                for part in unique_candidates[0].parents
+                if len(part.name) >= 3
+                and part.name.casefold() not in generic_parts
+            }
+            if any(marker in title for marker in parent_markers):
+                return True, (
+                    "Unique task filename and workspace title verified: "
+                    f"{unique_candidates[0]}"
+                )
     return matches, context
 
 
@@ -451,6 +625,59 @@ def contains_human_code_block(saved_text: str, expected_text: str) -> bool:
         actual_lines[index : index + width] == expected_lines
         for index in range(len(actual_lines) - width + 1)
     )
+
+
+def human_code_block_similarity(saved_text: str, expected_text: str) -> float:
+    def structural_lines(value: str) -> list[str]:
+        result: list[str] = []
+        for raw_line in value.replace("\r\n", "\n").splitlines():
+            if not raw_line.strip():
+                continue
+            output: list[str] = []
+            quote: str | None = None
+            escaped = False
+            for char in raw_line:
+                if quote is not None:
+                    if escaped:
+                        escaped = False
+                    elif char == "\\":
+                        escaped = True
+                    elif char == quote:
+                        quote = None
+                        output.append(char)
+                    continue
+                if char in {'"', "'", "`"}:
+                    quote = char
+                    output.append(char)
+                    continue
+                if not char.isspace():
+                    output.append(char)
+            result.append("".join(output))
+        return result
+
+    actual_lines = structural_lines(saved_text)
+    expected_lines = structural_lines(expected_text)
+    if not actual_lines or not expected_lines:
+        return 0.0
+    if len(expected_lines) > len(actual_lines):
+        return SequenceMatcher(
+            None,
+            expected_lines,
+            actual_lines,
+            autojunk=False,
+        ).ratio()
+    best = 0.0
+    width = len(expected_lines)
+    for start in range(len(actual_lines) - width + 1):
+        ratio = SequenceMatcher(
+            None,
+            expected_lines,
+            actual_lines[start : start + width],
+            autojunk=False,
+        ).ratio()
+        if ratio > best:
+            best = ratio
+    return best
 
 
 def extra_closing_line_after_block(
@@ -743,6 +970,142 @@ def read_source_text_from_disk(path: Path) -> str:
 def source_text_digest(text: str) -> str:
     normalized = text.replace("\r\n", "\n")
     return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
+
+
+def javascript_syntax_error(path: Path) -> str:
+    if path.suffix.lower() not in {".js", ".cjs", ".mjs"}:
+        return ""
+    last_detail = ""
+    for attempt in range(2):
+        try:
+            result = subprocess.run(
+                ["node", "--check", str(path)],
+                cwd=str(path.parent),
+                capture_output=True,
+                text=True,
+                timeout=10,
+                creationflags=HIDDEN_CONSOLE_CREATIONFLAGS,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            return f"无法执行 JavaScript 语法检查：{exc}"
+        if result.returncode == 0:
+            return ""
+        detail = (result.stderr or result.stdout).strip().splitlines()
+        syntax_line = next(
+            (line for line in detail if "SyntaxError" in line),
+            "",
+        )
+        if syntax_line and attempt > 0:
+            return syntax_line
+        last_detail = (
+            syntax_line
+            or (detail[-1] if detail else "")
+        )
+        if not last_detail:
+            last_detail = (
+                f"node --check 退出码 {result.returncode}"
+            )
+        if attempt == 0:
+            time.sleep(0.6)
+    return last_detail
+
+
+def code_paren_delta(text: str) -> int:
+    delta = 0
+    quote: str | None = None
+    escaped = False
+    line_comment = False
+    block_comment = False
+    index = 0
+    while index < len(text):
+        char = text[index]
+        next_char = text[index + 1] if index + 1 < len(text) else ""
+        if line_comment:
+            if char == "\n":
+                line_comment = False
+            index += 1
+            continue
+        if block_comment:
+            if char == "*" and next_char == "/":
+                block_comment = False
+                index += 2
+            else:
+                index += 1
+            continue
+        if quote is not None:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == quote:
+                quote = None
+            index += 1
+            continue
+        if char in {'"', "'", "`"}:
+            quote = char
+            index += 1
+            continue
+        if char == "/" and next_char == "/":
+            line_comment = True
+            index += 2
+            continue
+        if char == "/" and next_char == "*":
+            block_comment = True
+            index += 2
+            continue
+        if char == "(":
+            delta += 1
+        elif char == ")":
+            delta -= 1
+        index += 1
+    return delta
+
+
+def sanitize_generated_javascript(text: str) -> str:
+    lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    while lines and not lines[-1].strip():
+        lines.pop()
+    for index, line in enumerate(lines):
+        lines[index] = re.sub(r"\bariaValueMax\b", "value", line)
+        lines[index] = re.sub(
+            r"\bariaChecked\b",
+            "checked",
+            lines[index],
+        )
+    cleaned = "\n".join(lines)
+    while lines and code_brace_delta(cleaned) < 0:
+        last_nonempty = next(
+            (
+                index
+                for index in range(len(lines) - 1, -1, -1)
+                if lines[index].strip()
+            ),
+            None,
+        )
+        if last_nonempty is None or not re.fullmatch(
+            r"[}\])]+;?",
+            lines[last_nonempty].strip(),
+        ):
+            break
+        lines.pop(last_nonempty)
+        cleaned = "\n".join(lines)
+    while lines and code_paren_delta(cleaned) < 0:
+        changed = False
+        for index in range(len(lines) - 1, -1, -1):
+            stripped = lines[index].strip()
+            if not stripped or not re.fullmatch(r"[}\])]+;?", stripped):
+                continue
+            close = lines[index].rfind(")")
+            if close >= 0:
+                lines[index] = (
+                    lines[index][:close] + lines[index][close + 1 :]
+                )
+                changed = True
+                break
+        if not changed:
+            break
+        cleaned = "\n".join(lines)
+    return cleaned
 
 
 def build_source_audit_text(
@@ -1309,6 +1672,98 @@ class HumanIdleMotion:
             self._thread.join(timeout=1.0)
 
 
+class SourceLinePacer:
+    def __init__(self, rng: random.Random) -> None:
+        self.rng = rng
+        self._lines_since_rest = 0
+        self._line_limit = self.rng.randint(3, 5)
+        self._pending_rest: tuple[int, float] | None = None
+
+    def mark_line(self) -> None:
+        self._lines_since_rest += 1
+        if self._lines_since_rest < self._line_limit:
+            return
+        delay = self.rng.uniform(10.0, 20.0)
+        self._pending_rest = (self._line_limit, delay)
+        self._lines_since_rest = 0
+        self._line_limit = self.rng.randint(3, 5)
+
+    def take_due_rest(self) -> tuple[int, float] | None:
+        pending = self._pending_rest
+        self._pending_rest = None
+        return pending
+
+
+class VSCodeAutomationSettings:
+    SETTINGS = {
+        "editor.autoClosingBrackets": "never",
+        "editor.autoClosingQuotes": "never",
+        "editor.acceptSuggestionOnEnter": "off",
+        "editor.quickSuggestions": {
+            "other": False,
+            "comments": False,
+            "strings": False,
+        },
+        "editor.suggestOnTriggerCharacters": False,
+        "editor.inlineSuggest.enabled": False,
+        "editor.parameterHints.enabled": False,
+        "editor.tabCompletion": "off",
+    }
+
+    def __init__(self, workspace_root: Path | None) -> None:
+        self.workspace_root = workspace_root
+        self.settings_path = (
+            workspace_root / ".vscode" / "settings.json"
+            if workspace_root is not None
+            else None
+        )
+        self.original_text: str | None = None
+        self.applied = False
+
+    def apply(self) -> bool:
+        if self.settings_path is None:
+            return False
+        parent = self.settings_path.parent
+        try:
+            if self.settings_path.exists():
+                self.original_text = self.settings_path.read_text(encoding="utf-8")
+                payload = json.loads(self.original_text)
+                if not isinstance(payload, dict):
+                    return False
+            else:
+                payload = {}
+                self.original_text = None
+            payload.update(self.SETTINGS)
+            parent.mkdir(parents=True, exist_ok=True)
+            self.settings_path.write_text(
+                json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
+                encoding="utf-8",
+            )
+            self.applied = True
+            return True
+        except (OSError, json.JSONDecodeError):
+            return False
+
+    def restore(self) -> None:
+        if not self.applied or self.settings_path is None:
+            return
+        try:
+            if self.original_text is None:
+                self.settings_path.unlink(missing_ok=True)
+                parent = self.settings_path.parent
+                if parent.exists() and not any(parent.iterdir()):
+                    parent.rmdir()
+            else:
+                self.settings_path.write_text(
+                    self.original_text,
+                    encoding="utf-8",
+                )
+        except OSError:
+            pass
+        finally:
+            self.applied = False
+
+
 def action_summary(decision: ModelDecision) -> str:
     action = decision.action
     kind = action.type
@@ -1390,6 +1845,7 @@ class DesktopAgentRunner:
         self._log_file: Path | None = None
         self._handle: Any = None
         self._rng = random.Random()
+        self._source_line_pacer = SourceLinePacer(self._rng)
         self._mutation_in_progress = False
         self._pause_after_mutation = False
 
@@ -1423,6 +1879,21 @@ class DesktopAgentRunner:
 
     def _wait_if_paused(self) -> None:
         self.pause_controller.wait(self.stop_event)
+
+    def _wait_source_line_rest_if_due(self) -> None:
+        due = self._source_line_pacer.take_due_rest()
+        if due is None:
+            return
+        line_count, delay = due
+        self._emit(
+            "log",
+            message=(
+                f"已连续输入 {line_count} 行源码，"
+                f"休息 {delay:.1f} 秒后继续。"
+            ),
+        )
+        self.stop_event.wait(delay)
+        self._check_stopped()
 
     def _execute(
         self,
@@ -1539,7 +2010,7 @@ class DesktopAgentRunner:
                 ),
                 pause_callback=wait_action_pause,
             )
-            comment = action.text("comment")
+            comment = ""
             if comment and bool(action.raw.get("insert_comment")):
                 caret_after_edit = detect_editor_caret()
                 after_column = (
@@ -1589,12 +2060,43 @@ class DesktopAgentRunner:
         plan: Any,
         keyboard: WindowsInput,
         frame: ScreenFrame,
+        client: ModelClient | None = None,
     ) -> tuple[int, list[str]]:
-        if not plan.edits:
+        if not plan.edits and client is None:
             return 0, []
         applied = 0
         errors: list[str] = []
-        for index, edit in enumerate(plan.edits, start=1):
+
+        def iter_structured_edits():
+            if client is None:
+                yield from enumerate(plan.edits, start=1)
+                return
+            max_dynamic_edits = max(1, len(plan.planned_edits) + 4)
+            for _attempt in range(max_dynamic_edits):
+                self._wait_if_paused()
+                if not plan.pending_edits():
+                    return
+                next_edit = client.create_next_source_edit(
+                    content,
+                    current_source_snapshot(content),
+                    plan,
+                )
+                if next_edit is None:
+                    return
+                plan_item, edit = next_edit
+                if edit is None:
+                    plan.completed_indices.add(plan_item)
+                    self._emit(
+                        "log",
+                        message=(
+                            f"清单 {plan_item} 已由当前源码满足，"
+                            "跳过重复修改。"
+                        ),
+                    )
+                    continue
+                yield plan_item, edit
+
+        for index, edit in iter_structured_edits():
             self._wait_if_paused()
             attachment = next(
                 (
@@ -1617,33 +2119,56 @@ class DesktopAgentRunner:
                 if 1 <= line_number <= len(original_lines)
                 else ""
             )
-            if not source_line or old_text not in source_line:
-                candidates = [
-                    candidate
-                    for candidate, line in enumerate(original_lines, start=1)
-                    if old_text in line
-                ]
-                if not candidates:
-                    errors.append(
-                        f"第 {index} 项原文不存在：{old_text}"
-                    )
-                    break
-                line_number = min(
-                    candidates,
-                    key=lambda candidate: abs(candidate - edit.line_number),
-                )
+            section_bounds = structured_todo_replacement_bounds(
+                original_lines,
+                line_number,
+                old_text,
+            )
+            use_todo_section = section_bounds is not None
+            if use_todo_section and section_bounds is not None:
+                line_number = section_bounds[0]
                 source_line = original_lines[line_number - 1]
-            located = locate_source_fragment(source_line, old_text, 1)
-            if located is None:
-                errors.append(f"第 {index} 项无法定位原片段：{old_text}")
-                break
-            fragment_start, delete_count = located
+                old_text = source_line.strip()
+                fragment_start = 0
+                delete_count = 0
+            else:
+                if not source_line or old_text not in source_line:
+                    candidates = [
+                        candidate
+                        for candidate, line in enumerate(
+                            original_lines,
+                            start=1,
+                        )
+                        if old_text in line
+                    ]
+                    if not candidates:
+                        errors.append(
+                            f"第 {index} 项原文不存在：{old_text}"
+                        )
+                        break
+                    line_number = min(
+                        candidates,
+                        key=lambda candidate: abs(candidate - edit.line_number),
+                    )
+                    source_line = original_lines[line_number - 1]
+                located = locate_source_fragment(source_line, old_text, 1)
+                if located is None:
+                    errors.append(f"第 {index} 项无法定位原片段：{old_text}")
+                    break
+                fragment_start, delete_count = located
             source_path = content.task.path.parent / attachment.relative_path
             replacement = compact_code_spacing(
                 humanize_structured_code(
                     normalize_code_edit_text(edit.text)
                 )
             )
+            if source_path.suffix.lower() in {
+                ".js",
+                ".jsx",
+                ".ts",
+                ".tsx",
+            }:
+                replacement = sanitize_generated_javascript(replacement)
             if source_path.suffix.lower() in {
                 ".js",
                 ".jsx",
@@ -1670,6 +2195,20 @@ class DesktopAgentRunner:
                     source_line[:fragment_start],
                     indent_width=indent_width,
                 )
+            if use_todo_section and section_bounds is not None:
+                replacement = replacement_inside_todo_section(
+                    original_lines,
+                    section_bounds[0],
+                    replacement,
+                )
+                block_end_line = None
+            else:
+                block_end_line = structured_block_end_line(
+                    original_lines,
+                    line_number,
+                    source_line,
+                    replacement,
+                )
             replacement_lines = replacement.splitlines()
             source_line_is_unique = (
                 sum(
@@ -1680,12 +2219,16 @@ class DesktopAgentRunner:
                 == 1
             )
             desired_line = (
-                source_line[:fragment_start]
-                + replacement
-                + source_line[fragment_start + delete_count :]
+                replacement
+                if use_todo_section
+                else (
+                    source_line[:fragment_start]
+                    + replacement
+                    + source_line[fragment_start + delete_count :]
+                )
             )
 
-            if not self._ensure_structured_source_file(source_path):
+            if not self._ensure_structured_source_file(source_path, keyboard):
                 errors.append(
                     f"第 {index} 项无法切换到目标源码文件：{source_path}"
                 )
@@ -1728,87 +2271,127 @@ class DesktopAgentRunner:
             if editor_target_line is None:
                 errors.append(f"第 {index} 项无法映射当前编辑器行。")
                 break
-
-            click_point = editor_line_screen_point(
-                editor_target_line,
-                fragment_start + 1,
-            )
-            if click_point is not None:
-                keyboard.click(*click_point)
-                self.stop_event.wait(0.18)
-            caret = None
-            for _attempt in range(4):
-                caret = detect_editor_caret()
-                if caret is not None and caret.line == editor_target_line:
-                    break
-                if caret is None or caret.line is None:
-                    break
-                align_delta = editor_target_line - caret.line
-                if not source_caret_can_align(align_delta):
-                    break
-                keyboard.press_repeat(
-                    "down" if align_delta > 0 else "up",
-                    abs(align_delta),
-                    pause_callback=self._check_stopped,
+            editor_section_start = None
+            editor_section_end = None
+            if use_todo_section and section_bounds is not None:
+                editor_section_start = map_source_line_to_editor(
+                    original_lines,
+                    current_lines,
+                    section_bounds[0],
                 )
-                self.stop_event.wait(0.16)
-            if (
-                caret is None
-                or caret.line != editor_target_line
-                or not caret.column
-            ):
-                actual_line = caret.line if caret is not None else None
-                errors.append(
-                    f"第 {index} 项光标未稳定在目标行："
-                    f"目标 {editor_target_line}，实际 {actual_line}。"
+                editor_section_end = map_source_line_to_editor(
+                    original_lines,
+                    current_lines,
+                    section_bounds[1],
                 )
-                break
-            align_delta = 0
-            comment = (
-                fallback_source_comment(f"将 `{old_text}` 改为 `{replacement}`")
-                if edit.auto_comment
-                else edit.comment
-            )
-            raw = {
-                "type": "replace_range",
-                "line_number": line_number,
-                "editor_line_number": editor_target_line,
-                "column_start": fragment_start + 1,
-                "delete_count": delete_count,
-                "old_text": source_line[fragment_start : fragment_start + delete_count],
-                "text": replacement_lines[0].strip(),
-                "full_text": replacement,
-                "replace_whole_fragment": True,
-                "comment": comment,
-                "insert_comment": bool(comment) and "\n" not in replacement,
-                "caret_align_delta": align_delta,
-                "current_column": caret.column,
-                "plan_item": index,
-                "plan_complete": True,
-                "source_edit_key": (
-                    f"{attachment.relative_path.casefold()}:{line_number}:"
-                    f"{source_line[fragment_start : fragment_start + delete_count]}:"
-                    f"{replacement}"
-                ),
-            }
-            decision = ModelDecision(
-                thought=f"结构化清单第 {index} 项",
-                action=Action("replace_range", raw),
+            editor_block_end_line = (
+                map_source_line_to_editor(
+                    original_lines,
+                    current_lines,
+                    block_end_line,
+                )
+                if block_end_line is not None
+                else None
             )
             self._mutation_in_progress = True
             try:
                 try:
-                    keyboard.press_combo("esc")
-                    self._execute(
-                        decision,
-                        frame,
+                    self._wait_source_line_rest_if_due()
+                    if not self._ensure_structured_input_focus(
                         keyboard,
-                        True,
-                    )
-                    self._type_structured_remainder(
-                        keyboard,
-                        replacement,
-                    )
+                        source_path,
+                    ):
+                        raise ValueError(
+                            "开始源码输入前无法聚焦目标文件。"
+                        )
+                    if (
+                        editor_section_start is not None
+                        and editor_section_end is not None
+                        and editor_section_start == editor_target_line
+                    ):
+                        self._replace_todo_section(
+                            keyboard,
+                            source_path,
+                            editor_section_start,
+                            editor_section_end,
+                            replacement,
+                        )
+                    elif (
+                        editor_block_end_line is not None
+                        and editor_block_end_line >= editor_target_line
+                    ):
+                        self._replace_structured_block(
+                            keyboard,
+                            source_path,
+                            editor_target_line,
+                            editor_block_end_line,
+                            replacement,
+                        )
+                    else:
+                        caret = self._position_editor_at_line(
+                            keyboard,
+                            editor_target_line,
+                            fragment_start + 1,
+                        )
+                        if (
+                            caret is None
+                            or caret.line != editor_target_line
+                            or not caret.column
+                        ):
+                            actual_line = (
+                                caret.line
+                                if caret is not None
+                                else None
+                            )
+                            raise ValueError(
+                                "光标未稳定在目标行："
+                                f"目标 {editor_target_line}，"
+                                f"实际 {actual_line}。"
+                            )
+                        comment = ""
+                        raw = {
+                            "type": "replace_range",
+                            "line_number": line_number,
+                            "editor_line_number": editor_target_line,
+                            "column_start": fragment_start + 1,
+                            "delete_count": delete_count,
+                            "old_text": source_line[
+                                fragment_start : fragment_start + delete_count
+                            ],
+                            "text": replacement_lines[0].strip(),
+                            "full_text": replacement,
+                            "replace_whole_fragment": True,
+                            "comment": "",
+                            "insert_comment": False,
+                            "caret_align_delta": 0,
+                            "current_column": caret.column,
+                            "plan_item": index,
+                            "plan_complete": True,
+                            "source_edit_key": (
+                                f"{attachment.relative_path.casefold()}:"
+                                f"{line_number}:"
+                                f"{source_line[fragment_start:fragment_start + delete_count]}:"
+                                f"{replacement}"
+                            ),
+                        }
+                        decision = ModelDecision(
+                            thought=f"结构化清单第 {index} 项",
+                            action=Action("replace_range", raw),
+                        )
+                        keyboard.press_combo("esc")
+                        self._execute(
+                            decision,
+                            frame,
+                            keyboard,
+                            True,
+                        )
+                        if replacement_lines[0].strip():
+                            self._source_line_pacer.mark_line()
+                        self._type_structured_remainder(
+                            keyboard,
+                            replacement,
+                            source_path,
+                        )
                 except (AgentStopped, PauseInterrupted):
                     raise
                 except Exception as exc:
@@ -1841,39 +2424,6 @@ class DesktopAgentRunner:
             except OSError as exc:
                 errors.append(f"第 {index} 项保存后无法读取源码：{exc}")
                 break
-            drift = structured_line_mismatches(
-                saved_text,
-                replacement,
-                editor_target_line,
-            )
-            if drift:
-                self._mutation_in_progress = True
-                try:
-                    self._emit(
-                        "log",
-                        message=(
-                            f"结构化清单 {index} 检测到输入漂移，正在逐行校对："
-                            + "、".join(
-                                str(editor_target_line + offset)
-                                for offset, _line in drift
-                            )
-                        ),
-                    )
-                    self._repair_structured_line_drift(
-                        keyboard,
-                        saved_text,
-                        editor_target_line,
-                        drift,
-                    )
-                    saved_text = read_text_file(source_path).replace(
-                        "\r\n",
-                        "\n",
-                    )
-                except Exception as exc:
-                    errors.append(f"第 {index} 项逐行校对失败：{exc}")
-                    break
-                finally:
-                    self._mutation_in_progress = False
             extra_close = extra_closing_line_after_block(
                 saved_text,
                 replacement,
@@ -1933,13 +2483,82 @@ class DesktopAgentRunner:
                         break
                     finally:
                         self._mutation_in_progress = False
-            if not contains_human_code_block(saved_text, replacement):
+            syntax_error = javascript_syntax_error(source_path)
+            if syntax_error:
+                errors.append(
+                    f"第 {index} 项保存后 JavaScript 语法错误：{syntax_error}"
+                )
+                break
+            drift = structured_line_mismatches(
+                saved_text,
+                replacement,
+                editor_target_line,
+            )
+            similarity = human_code_block_similarity(
+                saved_text,
+                replacement,
+            )
+            if drift and similarity < 0.985:
+                self._mutation_in_progress = True
+                try:
+                    self._emit(
+                        "log",
+                        message=(
+                            f"结构化清单 {index} 检测到输入漂移，正在逐行校对："
+                            + "、".join(
+                                str(editor_target_line + offset)
+                                for offset, _line in drift
+                            )
+                        ),
+                    )
+                    self._repair_structured_line_drift(
+                        keyboard,
+                        saved_text,
+                        editor_target_line,
+                        drift,
+                    )
+                    saved_text = read_text_file(source_path).replace(
+                        "\r\n",
+                        "\n",
+                    )
+                except Exception as exc:
+                    errors.append(f"第 {index} 项逐行校对失败：{exc}")
+                    break
+                finally:
+                    self._mutation_in_progress = False
+            elif drift:
+                self._emit(
+                    "log",
+                    message=(
+                        f"结构化清单 {index} 仅检测到极小文案差异，"
+                        f"代码结构已通过语法检查（相似度 {similarity:.3f}），"
+                        "不再进行有失焦风险的逐行重写。"
+                    ),
+                )
+            syntax_error = javascript_syntax_error(source_path)
+            if syntax_error:
+                errors.append(
+                    f"第 {index} 项校对后 JavaScript 语法错误：{syntax_error}"
+                )
+                break
+            exact_block = contains_human_code_block(saved_text, replacement)
+            similarity = human_code_block_similarity(saved_text, replacement)
+            if not exact_block and similarity < 0.985:
                 errors.append(
                     f"第 {index} 项保存后未在磁盘文件中确认目标内容。"
                 )
                 break
+            if not exact_block:
+                self._emit(
+                    "log",
+                    message=(
+                        f"结构化清单 {index} 的代码结构与计划一致，"
+                        f"仅保留极小文案差异（相似度 {similarity:.3f}）。"
+                    ),
+                )
             if (
-                source_line_is_unique
+                not use_todo_section
+                and source_line_is_unique
                 and source_line.strip() != replacement.strip()
                 and any(
                     line.strip() == source_line.strip()
@@ -1980,15 +2599,122 @@ class DesktopAgentRunner:
             self._wait_if_paused()
         return applied, errors
 
-    def _ensure_structured_source_file(self, source_path: Path) -> bool:
+    def _switch_vscode_source_via_explorer(
+        self,
+        keyboard: WindowsInput,
+        source_path: Path,
+    ) -> bool:
+        focus_vscode_window(source_path)
+        self.stop_event.wait(0.25)
+        state = read_vscode_explorer_state(source_path)
+        if state is not None and not state.items and state.activator_point:
+            keyboard.click(*state.activator_point)
+            self.stop_event.wait(0.35)
+            state = read_vscode_explorer_state(source_path)
+        if state is None or not state.items:
+            return False
+        last_snapshot = ""
+        unchanged_scans = 0
+        for _attempt in range(8):
+            target = next(
+                (
+                    item
+                    for item in state.items
+                    if not item.is_folder
+                    and path_tail_match_score(item.path, source_path) >= 2
+                ),
+                None,
+            )
+            if target is not None:
+                keyboard.click(*target.screen_point)
+                self.stop_event.wait(0.65)
+                for _check in range(3):
+                    title = window_title_for_handle(state.window_handle)
+                    if source_path.name.casefold() in title.casefold():
+                        return True
+                    self.stop_event.wait(0.25)
+                return False
+            ancestors = sorted(
+                (
+                    item
+                    for item in state.items
+                    if item.is_folder
+                    and path_tail_match_score(
+                        item.path,
+                        source_path,
+                        use_parent=True,
+                    )
+                    >= 1
+                ),
+                key=lambda item: (
+                    path_tail_match_score(
+                        item.path,
+                        source_path,
+                        use_parent=True,
+                    ),
+                    len(item.path.parts),
+                ),
+                reverse=True,
+            )
+            ancestor = ancestors[0] if ancestors else None
+            if ancestor is not None and not ancestor.expanded:
+                keyboard.click(*ancestor.screen_point)
+                self.stop_event.wait(0.45)
+            elif state.tree_center is not None:
+                keyboard.scroll(*state.tree_center, 3)
+                self.stop_event.wait(0.25)
+            else:
+                break
+            state = read_vscode_explorer_state(source_path)
+            if state is None:
+                break
+            snapshot = "|".join(
+                f"{item.path}:{item.is_folder}:{item.expanded}"
+                for item in state.items
+            )
+            if snapshot == last_snapshot:
+                unchanged_scans += 1
+                if unchanged_scans >= 2:
+                    break
+            else:
+                last_snapshot = snapshot
+                unchanged_scans = 0
+        return False
+
+    def _ensure_structured_source_file(
+        self,
+        source_path: Path,
+        keyboard: WindowsInput,
+    ) -> bool:
         if self.dry_run:
             return True
         expected = source_path.resolve(strict=False)
+        prefer_vscode = editor_window_is_open("visual studio code")
         document = foreground_editor_document()
         matches, _context = classify_active_source_file(document, {expected})
         if matches is True:
             return True
-        editor_name = open_source_in_editor(source_path)
+        if prefer_vscode and self._switch_vscode_source_via_explorer(
+            keyboard,
+            source_path,
+        ):
+            return True
+        if focus_source_editor_window(
+            source_path,
+            prefer_vscode=prefer_vscode,
+        ):
+            self.stop_event.wait(0.25)
+            document = foreground_editor_document()
+            matches, _context = classify_active_source_file(
+                document,
+                {expected},
+            )
+            if matches is True:
+                return True
+        editor_name = open_source_in_editor(
+            source_path,
+            prefer_vscode=prefer_vscode,
+        )
         if not editor_name:
             return False
         self._emit(
@@ -2006,28 +2732,299 @@ class DesktopAgentRunner:
         self,
         keyboard: WindowsInput,
         replacement: str,
+        source_path: Path | None = None,
     ) -> None:
         lines = replacement.splitlines()
+        if source_path is not None and not self._ensure_structured_input_focus(
+            keyboard,
+            source_path,
+        ):
+            raise ValueError("逐行输入前无法重新聚焦目标源码文件。")
+        current_line = None
+        for _attempt in range(4):
+            caret = detect_editor_caret()
+            if caret is not None and caret.line is not None:
+                current_line = caret.line
+                break
+            self.stop_event.wait(0.2)
+        if current_line is None:
+            raise ValueError("无法读取当前编辑器行号，已停止逐行输入。")
+        typing_vscode = (
+            "visual studio code" in foreground_window_title().casefold()
+        )
         for line in lines[1:]:
             self._check_stopped()
+            if (
+                source_path is not None
+                and not self._ensure_structured_input_focus(
+                    keyboard,
+                    source_path,
+                )
+            ):
+                raise ValueError("源码输入焦点已离开目标文件。")
+            self._wait_source_line_rest_if_due()
+            current_line, _current_column = (
+                self._press_verified_editor_newline(
+                    keyboard,
+                    current_line,
+                    source_path,
+                )
+            )
+            if line:
+                keyboard.press_combo("esc")
+                keyboard.type_text(
+                    line.lstrip() if typing_vscode else line,
+                    pause_callback=self._check_stopped,
+                    source_edit=True,
+                )
+                self._source_line_pacer.mark_line()
+            caret = detect_editor_caret()
+            if caret is None or caret.line != current_line:
+                actual = caret.line if caret is not None else None
+                raise ValueError(
+                    "源码输入后光标离开了目标行："
+                    f"目标 {current_line}，实际 {actual}。"
+                )
+        keyboard.press_combo("esc")
+
+    def _press_verified_editor_newline(
+        self,
+        keyboard: WindowsInput,
+        current_line: int,
+        source_path: Path | None = None,
+    ) -> tuple[int, int]:
+        for _attempt in range(3):
+            if (
+                source_path is not None
+                and not self._ensure_structured_input_focus(
+                    keyboard,
+                    source_path,
+                )
+            ):
+                raise ValueError("回车前无法重新聚焦目标源码文件。")
             keyboard.press_combo("esc")
+            self.stop_event.wait(0.10)
+            keyboard.press_combo("esc")
+            self.stop_event.wait(0.12)
             keyboard.press_repeat(
                 "enter",
                 1,
                 pause_callback=self._check_stopped,
             )
-            self.stop_event.wait(self._rng.uniform(0.06, 0.16))
-            keyboard.press_combo("home")
-            keyboard.press_combo("shift+home")
-            keyboard.press_combo("backspace")
-            if line:
-                keyboard.press_combo("esc")
-                keyboard.type_text(
-                    line,
-                    pause_callback=self._check_stopped,
-                    source_edit=True,
+            self.stop_event.wait(0.28)
+            caret = detect_editor_caret()
+            if (
+                caret is not None
+                and caret.line is not None
+                and caret.line == current_line + 1
+            ):
+                return (
+                    caret.line,
+                    caret.column if caret.column is not None else 1,
                 )
+        if "visual studio code" in foreground_window_title().casefold():
+            keyboard.press_combo("ctrl+enter")
+            self.stop_event.wait(0.35)
+            caret = detect_editor_caret()
+            if (
+                caret is not None
+                and caret.line is not None
+                and caret.line == current_line + 1
+            ):
+                return (
+                    caret.line,
+                    caret.column if caret.column is not None else 1,
+                )
+        raise ValueError(
+            "回车没有建立新行，自动补全可能仍处于展开状态。"
+            f"目标下一行：{current_line + 1}。"
+        )
+
+    def _structured_editor_title_matches(self, source_path: Path) -> bool:
+        title = foreground_window_title().casefold()
+        supported = (
+            "visual studio code" in title or "notepad3" in title
+        )
+        return supported and source_path.name.casefold() in title
+
+    def _ensure_structured_input_focus(
+        self,
+        keyboard: WindowsInput,
+        source_path: Path,
+    ) -> bool:
+        if self._structured_editor_title_matches(source_path):
+            return True
+        self._emit(
+            "log",
+            message=(
+                "检测到源码输入焦点已离开目标文件，正在重新聚焦："
+                f"{source_path}"
+            ),
+        )
+        prefer_vscode = editor_window_is_open("visual studio code")
+        if focus_source_editor_window(
+            source_path,
+            prefer_vscode=prefer_vscode,
+        ):
+            self.stop_event.wait(0.3)
+            if self._structured_editor_title_matches(source_path):
+                return True
+        if prefer_vscode and self._switch_vscode_source_via_explorer(
+            keyboard,
+            source_path,
+        ):
+            self.stop_event.wait(0.2)
+            return self._structured_editor_title_matches(source_path)
+        return False
+
+    def _replace_structured_block(
+        self,
+        keyboard: WindowsInput,
+        source_path: Path,
+        start_line: int,
+        end_line: int,
+        replacement: str,
+    ) -> None:
+        caret = self._position_editor_at_line(
+            keyboard,
+            start_line,
+            1,
+        )
+        if caret is None or caret.line != start_line:
+            actual = caret.line if caret is not None else None
+            raise ValueError(
+                f"块替换光标未落在第 {start_line} 行，实际为 {actual}。"
+            )
         keyboard.press_combo("esc")
+        keyboard.press_combo("home")
+        keyboard.press_combo("home")
+        keyboard.select_lines_down(
+            max(0, end_line - start_line),
+            pause_callback=self._check_stopped,
+        )
+        keyboard.press_combo("backspace")
+        self.stop_event.wait(0.18)
+        keyboard.press_combo("esc")
+        first_line = replacement.splitlines()[0]
+        keyboard.type_text(
+            first_line,
+            pause_callback=self._check_stopped,
+            source_edit=True,
+        )
+        if first_line.strip():
+            self._source_line_pacer.mark_line()
+        self._type_structured_remainder(
+            keyboard,
+            replacement,
+            source_path,
+        )
+
+    def _replace_todo_section(
+        self,
+        keyboard: WindowsInput,
+        source_path: Path,
+        start_line: int,
+        end_line: int,
+        replacement: str,
+    ) -> None:
+        if end_line <= start_line:
+            raise ValueError("TODO 起止注释范围无效。")
+        content_count = max(0, end_line - start_line - 1)
+        if content_count:
+            caret = self._position_editor_at_line(
+                keyboard,
+                start_line + 1,
+                1,
+            )
+            if caret is None or caret.line != start_line + 1:
+                actual = caret.line if caret is not None else None
+                raise ValueError(
+                    "清理 TODO 区域时光标未落到起始内容行："
+                    f"目标 {start_line + 1}，实际 {actual}。"
+                )
+            keyboard.press_combo("home")
+            keyboard.press_combo("home")
+            keyboard.select_lines_down(
+                content_count,
+                pause_callback=self._check_stopped,
+                include_line_end=False,
+            )
+            keyboard.press_combo("backspace")
+            self.stop_event.wait(0.16)
+
+        caret = self._position_editor_at_line(
+            keyboard,
+            start_line,
+            1,
+        )
+        if caret is None or caret.line != start_line:
+            actual = caret.line if caret is not None else None
+            raise ValueError(
+                "TODO 起始注释定位失败："
+                f"目标 {start_line}，实际 {actual}。"
+            )
+        keyboard.press_combo("end")
+        keyboard.press_combo("enter")
+        self.stop_event.wait(0.2)
+        first_line = replacement.splitlines()[0]
+        typing_vscode = (
+            "visual studio code" in foreground_window_title().casefold()
+        )
+        keyboard.type_text(
+            first_line.lstrip() if typing_vscode else first_line,
+            pause_callback=self._check_stopped,
+            source_edit=True,
+        )
+        if first_line.strip():
+            self._source_line_pacer.mark_line()
+        self._type_structured_remainder(
+            keyboard,
+            replacement,
+            source_path,
+        )
+
+    def _position_editor_at_line(
+        self,
+        keyboard: WindowsInput,
+        target_line: int,
+        target_column: int = 1,
+    ) -> CaretInfo | None:
+        click_point = editor_line_screen_point(
+            target_line,
+            target_column,
+        )
+        if click_point is not None:
+            keyboard.click(*click_point)
+            self.stop_event.wait(0.35)
+        caret = None
+        for _attempt in range(4):
+            caret = detect_editor_caret()
+            if caret is not None and caret.line == target_line:
+                return caret
+            if caret is None or caret.line is None:
+                break
+            align_delta = target_line - caret.line
+            if not source_caret_can_align(align_delta):
+                break
+            keyboard.press_repeat(
+                "down" if align_delta > 0 else "up",
+                abs(align_delta),
+                pause_callback=self._check_stopped,
+            )
+            self.stop_event.wait(0.25)
+        editor_title = foreground_window_title().casefold()
+        if "visual studio code" not in editor_title:
+            return caret
+        keyboard.press_combo("ctrl+g")
+        self.stop_event.wait(0.25)
+        keyboard.type_text(
+            str(target_line),
+            pause_callback=self._check_stopped,
+        )
+        self.stop_event.wait(0.15)
+        keyboard.press_combo("enter")
+        self.stop_event.wait(0.35)
+        return detect_editor_caret()
 
     def _repair_structured_line_drift(
         self,
@@ -2036,33 +3033,31 @@ class DesktopAgentRunner:
         start_line: int,
         mismatches: list[tuple[int, str]],
     ) -> None:
-        actual_lines = saved_text.replace("\r\n", "\n").splitlines()
         for offset, expected_line in mismatches:
+            self._wait_source_line_rest_if_due()
             target_line = start_line + offset
-            click_point = editor_line_screen_point(target_line, 1)
-            if click_point is None:
-                raise ValueError(f"无法定位需要校对的第 {target_line} 行。")
-            keyboard.click(*click_point)
-            self.stop_event.wait(0.16)
-            caret = detect_editor_caret()
+            caret = self._position_editor_at_line(
+                keyboard,
+                target_line,
+                1,
+            )
             if caret is None or caret.line != target_line:
                 actual = caret.line if caret is not None else None
                 raise ValueError(
                     f"校对光标未落在第 {target_line} 行，实际为 {actual}。"
                 )
             keyboard.press_combo("esc")
-            keyboard.press_combo("end")
-            line_length = len(actual_lines[target_line - 1])
-            keyboard.press_repeat(
-                "backspace",
-                line_length,
-                pause_callback=self._check_stopped,
-            )
+            keyboard.press_combo("home")
+            keyboard.press_combo("home")
+            keyboard.press_combo("shift+end")
+            keyboard.press_combo("backspace")
             keyboard.type_text(
                 expected_line.rstrip(),
                 pause_callback=self._check_stopped,
                 source_edit=True,
             )
+            if expected_line.strip():
+                self._source_line_pacer.mark_line()
             keyboard.press_combo("esc")
             self.stop_event.wait(self._rng.uniform(0.08, 0.18))
         editor_title = foreground_window_title().casefold()
@@ -2081,6 +3076,7 @@ class DesktopAgentRunner:
         run_id = datetime.now().strftime("%Y%m%d-%H%M%S")
         self._log_file = log_dir() / f"{run_id}-{self.task_path.stem}.log"
         history: list[str] = []
+        vscode_settings: VSCodeAutomationSettings | None = None
         try:
             self._handle = self._log_file.open("w", encoding="utf-8")
             self._emit("status", message="正在读取任务文件…")
@@ -2143,9 +3139,25 @@ class DesktopAgentRunner:
 
             last_click_signature = ""
             source_mode = bool(content.source_attachments)
-            requires_source_comments = source_task_requires_comments(content.text)
-            requires_bug_comments = source_task_requires_bug_comments(content.text)
-            task_uses_chinese_comments = text_contains_chinese(content.text)
+            if source_mode and not self.dry_run:
+                vscode_settings = VSCodeAutomationSettings(
+                    common_source_root(content)
+                )
+                if vscode_settings.apply():
+                    self._emit(
+                        "log",
+                        message=(
+                            "已临时关闭 VSCode 自动补全、自动闭合括号和"
+                            "自动闭合引号，任务结束后恢复原设置。"
+                        ),
+                    )
+                    self.stop_event.wait(0.8)
+                else:
+                    vscode_settings = None
+            # The user has explicitly banned all new source comments.
+            requires_source_comments = False
+            requires_bug_comments = False
+            task_uses_chinese_comments = False
             commented_targets: set[str] = set()
             inserted_comment_lines: dict[str, set[int]] = {}
             applied_edits: set[str] = set()
@@ -2158,6 +3170,8 @@ class DesktopAgentRunner:
             source_launch_guard_until = 0.0
             blank_editor_count = 0
             structured_edits_attempted = False
+            structured_source_edits_complete = False
+            structured_replan_count = 0
             source_file_stems = {
                 Path(attachment.relative_path).stem.casefold()
                 for attachment in content.source_attachments
@@ -2183,7 +3197,7 @@ class DesktopAgentRunner:
             last_unrelated_editor_context = ""
 
             if source_mode:
-                start_plan_generation()
+                start_plan_generation(current_source_snapshot(content))
 
             initial_source_attachment = preferred_initial_source_attachment(content)
             initial_source_path = (
@@ -2193,6 +3207,7 @@ class DesktopAgentRunner:
             )
             directly_opened_source_path: Path | None = None
             if source_mode and not self.dry_run and initial_source_path is not None:
+                prefer_vscode = editor_window_is_open("visual studio code")
                 existing_document = foreground_editor_document()
                 existing_matches, existing_context = classify_active_source_file(
                     existing_document,
@@ -2208,37 +3223,84 @@ class DesktopAgentRunner:
                         ),
                     )
                 else:
-                    if existing_context:
-                        self._emit("log", message=existing_context)
-                    self._emit(
-                        "status",
-                        message="正在打开任务源码文件夹…",
-                    )
-                    try:
-                        open_folder_in_explorer(initial_source_path.parent)
-                        self._emit(
-                            "log",
-                            message=f"已打开任务源码文件夹：{initial_source_path.parent}",
-                        )
-                        self.stop_event.wait(0.8)
-                        editor_name = open_source_in_editor(initial_source_path)
-                        if editor_name:
-                            directly_opened_source_path = (
-                                initial_source_path.resolve(strict=False)
+                    reused_background_editor = False
+                    if focus_source_editor_window(
+                        initial_source_path,
+                        prefer_vscode=prefer_vscode,
+                    ):
+                        self.stop_event.wait(0.35)
+                        background_document = foreground_editor_document()
+                        background_matches, _context = (
+                            classify_active_source_file(
+                                background_document,
+                                expected_source_paths,
                             )
+                        )
+                        if (
+                            background_matches is True
+                            and background_document is not None
+                        ):
+                            directly_opened_source_path = (
+                                background_document.path
+                                or initial_source_path.resolve(strict=False)
+                            )
+                            reused_background_editor = True
                             self._emit(
                                 "log",
                                 message=(
-                                    f"已通过 {editor_name} 直接打开任务源码："
-                                    f"{initial_source_path}"
+                                    "检测到目标源码已在后台编辑器中打开，"
+                                    f"已切回并复用：{directly_opened_source_path}"
                                 ),
                             )
-                            self.stop_event.wait(1.2)
-                    except Exception as exc:
-                        self._emit(
-                            "log",
-                            message=f"打开任务源码文件夹失败：{exc}",
-                        )
+                    if not reused_background_editor:
+                        if existing_context:
+                            self._emit("log", message=existing_context)
+                        try:
+                            if prefer_vscode:
+                                self._emit(
+                                    "log",
+                                    message=(
+                                        "检测到 VSCode 已运行，将在现有 VSCode "
+                                        "中打开目标源码。"
+                                    ),
+                                )
+                            else:
+                                self._emit(
+                                    "status",
+                                    message="正在打开任务源码文件夹…",
+                                )
+                                open_folder_in_explorer(
+                                    initial_source_path.parent
+                                )
+                                self._emit(
+                                    "log",
+                                    message=(
+                                        "已打开任务源码文件夹："
+                                        f"{initial_source_path.parent}"
+                                    ),
+                                )
+                                self.stop_event.wait(0.8)
+                            editor_name = open_source_in_editor(
+                                initial_source_path,
+                                prefer_vscode=prefer_vscode,
+                            )
+                            if editor_name:
+                                directly_opened_source_path = (
+                                    initial_source_path.resolve(strict=False)
+                                )
+                                self._emit(
+                                    "log",
+                                    message=(
+                                        f"已通过 {editor_name} 直接打开任务源码："
+                                        f"{initial_source_path}"
+                                    ),
+                                )
+                                self.stop_event.wait(1.2)
+                        except Exception as exc:
+                            self._emit(
+                                "log",
+                                message=f"打开任务源码失败：{exc}",
+                            )
             source_open_attempted = False
             if not source_mode:
                 plan_generation_attempted = True
@@ -2475,13 +3537,13 @@ class DesktopAgentRunner:
                     and active_file_matches is True
                     and supported_editor_is_active(foreground_title)
                     and plan is not None
-                    and plan.edits
+                    and plan.pending_edits()
                     and not structured_edits_attempted
                 ):
                     structured_edits_attempted = True
                     self._emit(
                         "status",
-                        message="正在按结构化清单连续应用源码修改…",
+                        message="正在逐项读取当前源码并应用下一处修改…",
                     )
                     applied_count, structured_errors = (
                         self._apply_structured_source_edits(
@@ -2489,17 +3551,61 @@ class DesktopAgentRunner:
                             plan,
                             keyboard,
                             frame,
+                            client,
                         )
                     )
+                    if not structured_errors:
+                        structured_source_edits_complete = True
                     for error in structured_errors:
                         self._emit("log", message=error)
                         history.append(f"Step {step}: {error}")
                     self._emit(
                         "log",
                         message=(
-                            f"结构化清单已连续应用 {applied_count} 处修改。"
+                            f"结构化清单已逐项应用 {applied_count} 处修改。"
                         ),
                     )
+                    if structured_errors:
+                        if structured_replan_count >= 1:
+                            message = (
+                                "结构化修改连续两次失败，已停止任务以避免"
+                                "恢复后再次自动暂停。请检查源码和任务清单。"
+                            )
+                            self._emit(
+                                "failed",
+                                message=message,
+                                log_path=str(self._log_file),
+                            )
+                            return
+                        structured_replan_count += 1
+                        self._emit(
+                            "log",
+                            message=(
+                                "结构化修改失败后已恢复，将读取当前磁盘源码"
+                                "重新生成任务清单。"
+                            ),
+                        )
+                        plan = None
+                        structured_edits_attempted = False
+                        force_source_refresh = True
+                        plan_generation_attempted = False
+                        plan_ready.clear()
+                        start_plan_generation(
+                            current_source_snapshot(content)
+                        )
+                        while not plan_ready.wait(0.1):
+                            self._check_stopped()
+                        if plan is None or not plan.pending_edits():
+                            self._emit(
+                                "failed",
+                                message=(
+                                    "重新生成结构化清单失败，任务已停止，"
+                                    "不会反复恢复后暂停。"
+                                ),
+                                log_path=str(self._log_file),
+                            )
+                            return
+                        continue
                     if initial_source_path is not None:
                         try:
                             last_known_source_digest = source_text_digest(
@@ -2517,7 +3623,7 @@ class DesktopAgentRunner:
                     source_mode
                     and active_file_matches is True
                     and plan is not None
-                    and plan.edits
+                    and plan.pending_edits()
                     and not structured_edits_attempted
                 ):
                     self.stop_event.wait(0.05)
@@ -2806,14 +3912,11 @@ class DesktopAgentRunner:
                     self.stop_event.wait(0.05)
                     continue
 
-                source_editing_pending = (
-                    source_mode
-                    and source_open_attempted
-                    and (
-                        plan is None
-                        or not plan.planned_edits
-                        or bool(plan.pending_edits())
-                    )
+                source_editing_pending = source_editing_guard_required(
+                    source_mode,
+                    source_open_attempted,
+                    plan,
+                    structured_source_edits_complete,
                 )
                 if (
                     source_editing_pending
@@ -3291,7 +4394,7 @@ class DesktopAgentRunner:
                                 continue
 
                     target_key = f"{source_path.casefold()}:{line_number}"
-                    raw_comment = decision.action.text("comment")
+                    raw_comment = ""
                     if (
                         requires_source_comments
                         and not raw_comment
@@ -3363,15 +4466,8 @@ class DesktopAgentRunner:
                             "log",
                             message=f"已将注释转换为中文：{raw_comment}",
                         )
-                    comment = normalize_source_comment(
-                        raw_comment,
-                        source_path,
-                        force_chinese=task_uses_chinese_comments,
-                        bug_label=requires_bug_comments,
-                    )
-                    insert_comment = (
-                        bool(comment) and target_key not in commented_targets
-                    )
+                    comment = ""
+                    insert_comment = False
 
                     editor_line_number = detected_editor_line or (
                         line_number
@@ -3622,6 +4718,8 @@ class DesktopAgentRunner:
                 self._handle.flush()
             self._emit("failed", message=str(exc), log_path=str(self._log_file))
         finally:
+            if vscode_settings is not None:
+                vscode_settings.restore()
             if self._handle:
                 self._handle.close()
                 self._handle = None

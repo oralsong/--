@@ -74,6 +74,22 @@ class EditorDocumentInfo:
     filename: str
 
 
+@dataclass(frozen=True)
+class VSCodeExplorerItem:
+    path: Path
+    screen_point: tuple[int, int]
+    is_folder: bool
+    expanded: bool
+
+
+@dataclass(frozen=True)
+class VSCodeExplorerState:
+    window_handle: int
+    activator_point: tuple[int, int] | None
+    tree_center: tuple[int, int] | None
+    items: tuple[VSCodeExplorerItem, ...]
+
+
 _DOCUMENT_CACHE: dict[
     tuple[int, str],
     tuple[float, EditorDocumentInfo],
@@ -199,6 +215,13 @@ def _foreground_hwnd() -> int:
     return int(handle) if handle else 0
 
 
+def window_title_for_handle(hwnd: int) -> str:
+    try:
+        return _window_text(hwnd)
+    except Exception:
+        return ""
+
+
 def title_matches_source_path(title: str, source_path: Path) -> bool:
     folded = title.casefold()
     if source_path.name.casefold() not in folded:
@@ -208,7 +231,298 @@ def title_matches_source_path(title: str, source_path: Path) -> bool:
     return parent in normalized_title
 
 
-def focus_source_editor_window(source_path: Path) -> bool:
+def editor_window_is_open(application: str) -> bool:
+    marker = application.casefold()
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    callback_type = ctypes.WINFUNCTYPE(
+        wintypes.BOOL,
+        wintypes.HWND,
+        wintypes.LPARAM,
+    )
+    found = False
+
+    @callback_type
+    def callback(hwnd: int, _lparam: int) -> bool:
+        nonlocal found
+        if marker in _window_text(hwnd).casefold():
+            found = True
+            return False
+        return True
+
+    user32.EnumWindows(callback, 0)
+    return found
+
+
+def _bring_window_to_foreground(hwnd: int) -> bool:
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    user32.GetForegroundWindow.restype = wintypes.HWND
+    user32.GetWindowThreadProcessId.argtypes = [
+        wintypes.HWND,
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+    user32.AttachThreadInput.argtypes = [
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.BOOL,
+    ]
+    user32.AttachThreadInput.restype = wintypes.BOOL
+    if user32.IsIconic(wintypes.HWND(hwnd)):
+        user32.ShowWindow(wintypes.HWND(hwnd), 9)
+    foreground = user32.GetForegroundWindow()
+    foreground_thread = int(
+        user32.GetWindowThreadProcessId(foreground, None)
+    )
+    target_thread = int(
+        user32.GetWindowThreadProcessId(wintypes.HWND(hwnd), None)
+    )
+    current_thread = int(kernel32.GetCurrentThreadId())
+    attached = False
+    if (
+        foreground_thread
+        and current_thread
+        and foreground_thread != current_thread
+    ):
+        attached = bool(
+            user32.AttachThreadInput(
+                foreground_thread,
+                current_thread,
+                True,
+            )
+        )
+    try:
+        user32.BringWindowToTop(wintypes.HWND(hwnd))
+        user32.SetForegroundWindow(wintypes.HWND(hwnd))
+        user32.SetFocus(wintypes.HWND(hwnd))
+    finally:
+        if attached:
+            user32.AttachThreadInput(
+                foreground_thread,
+                current_thread,
+                False,
+            )
+    if _foreground_hwnd() == hwnd:
+        return True
+    if target_thread:
+        ctypes.WinDLL("user32").PostMessageW(
+            wintypes.HWND(hwnd),
+            0x0006,
+            0,
+            0,
+        )
+    return _foreground_hwnd() == hwnd
+
+
+def focus_vscode_window(preferred_path: Path | None = None) -> int | None:
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    callback_type = ctypes.WINFUNCTYPE(
+        wintypes.BOOL,
+        wintypes.HWND,
+        wintypes.LPARAM,
+    )
+    candidates: list[int] = []
+    expected = (
+        preferred_path.resolve(strict=False).as_posix().casefold()
+        if preferred_path is not None
+        else ""
+    )
+
+    @callback_type
+    def callback(hwnd: int, _lparam: int) -> bool:
+        if "visual studio code" in _window_text(hwnd).casefold():
+            candidates.append(int(hwnd))
+        return True
+
+    user32.EnumWindows(callback, 0)
+    for hwnd in candidates:
+        if not expected:
+            if _bring_window_to_foreground(hwnd):
+                return hwnd
+            continue
+        document = _vscode_document_path(hwnd)
+        if (
+            document is not None
+            and document.resolve(strict=False).as_posix().casefold()
+            == expected
+            and _bring_window_to_foreground(hwnd)
+        ):
+            return hwnd
+    for hwnd in candidates:
+        if _bring_window_to_foreground(hwnd):
+            return hwnd
+    return None
+
+
+def _rect_center(rect: tuple[int, int, int, int]) -> tuple[int, int]:
+    left, top, right, bottom = rect
+    return (left + (right - left) // 2, top + (bottom - top) // 2)
+
+
+def read_vscode_explorer_state(
+    preferred_path: Path | None = None,
+) -> VSCodeExplorerState | None:
+    try:
+        import uiautomation as auto
+    except Exception:
+        return None
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    callback_type = ctypes.WINFUNCTYPE(
+        wintypes.BOOL,
+        wintypes.HWND,
+        wintypes.LPARAM,
+    )
+    windows: list[int] = []
+
+    @callback_type
+    def callback(hwnd: int, _lparam: int) -> bool:
+        if "visual studio code" in _window_text(hwnd).casefold():
+            windows.append(int(hwnd))
+        return True
+
+    user32.EnumWindows(callback, 0)
+    expected = (
+        preferred_path.resolve(strict=False).as_posix().casefold()
+        if preferred_path is not None
+        else ""
+    )
+    best: VSCodeExplorerState | None = None
+    best_score = -1
+
+    def path_from_name(value: str) -> Path | None:
+        match = re.search(
+            r"(?i)([a-z]:[\\/][^\r\n\t<>|\"?*]+)",
+            value,
+        )
+        if not match:
+            return None
+        candidate = match.group(1).strip().rstrip(".,;)]}")
+        return Path(candidate) if candidate else None
+
+    for hwnd in windows:
+        root = auto.ControlFromHandle(hwnd)
+        if root is None:
+            continue
+        activator_point: tuple[int, int] | None = None
+        tree_rects: list[tuple[int, int, int, int]] = []
+        items: list[VSCodeExplorerItem] = []
+        for control, _depth in auto.WalkControl(root, maxDepth=28):
+            try:
+                control_type = str(control.ControlTypeName or "")
+                name = str(control.Name or "")
+                class_name = str(control.ClassName or "").casefold()
+                if control_type == "TabItemControl":
+                    folded = name.casefold()
+                    if "资源管理器" in name or (
+                        "explorer" in folded and "ctrl+shift+e" in folded
+                    ):
+                        rect = control.BoundingRectangle
+                        activator_point = _rect_center(
+                            (
+                                int(rect.left),
+                                int(rect.top),
+                                int(rect.right),
+                                int(rect.bottom),
+                            )
+                        )
+                    continue
+                if control_type == "TreeControl":
+                    rect = control.BoundingRectangle
+                    tree_rects.append(
+                        (
+                            int(rect.left),
+                            int(rect.top),
+                            int(rect.right),
+                            int(rect.bottom),
+                        )
+                    )
+                    continue
+                if control_type != "TreeItemControl":
+                    continue
+                item_path: Path | None = None
+                is_folder = False
+                for child, _child_depth in auto.WalkControl(
+                    control,
+                    maxDepth=4,
+                ):
+                    child_class = str(child.ClassName or "").casefold()
+                    if "explorer-item" not in child_class:
+                        continue
+                    item_path = path_from_name(str(child.Name or ""))
+                    if item_path is not None:
+                        is_folder = "folder-icon" in child_class
+                        break
+                if item_path is None:
+                    continue
+                expanded = False
+                try:
+                    pattern = control.GetExpandCollapsePattern()
+                    if pattern is not None:
+                        expanded = int(pattern.ExpandCollapseState) == 1
+                except Exception:
+                    pass
+                rect = control.BoundingRectangle
+                left = int(rect.left)
+                top = int(rect.top)
+                right = int(rect.right)
+                bottom = int(rect.bottom)
+                point = (
+                    min(right - 8, left + 90),
+                    top + (bottom - top) // 2,
+                )
+                items.append(
+                    VSCodeExplorerItem(
+                        path=item_path,
+                        screen_point=point,
+                        is_folder=is_folder,
+                        expanded=expanded,
+                    )
+                )
+            except Exception:
+                continue
+        if not items:
+            continue
+        score = len(items)
+        if expected:
+            expected_path = Path(expected)
+            score += 20 * sum(
+                1
+                for item in items
+                if item.path == expected_path
+                or item.path in expected_path.parents
+            )
+        item_tree_rect = next(
+            (
+                rect
+                for rect in tree_rects
+                if any(
+                    rect[0] <= item.screen_point[0] < rect[2]
+                    and rect[1] <= item.screen_point[1] < rect[3]
+                    for item in items
+                )
+            ),
+            None,
+        )
+        tree_center = (
+            _rect_center(item_tree_rect)
+            if item_tree_rect is not None
+            else None
+        )
+        if score > best_score:
+            best_score = score
+            best = VSCodeExplorerState(
+                window_handle=hwnd,
+                activator_point=activator_point,
+                tree_center=tree_center,
+                items=tuple(items),
+            )
+    return best
+
+
+def focus_source_editor_window(
+    source_path: Path,
+    prefer_vscode: bool = False,
+) -> bool:
     user32 = ctypes.WinDLL("user32", use_last_error=True)
     callback_type = ctypes.WINFUNCTYPE(
         wintypes.BOOL,
@@ -216,6 +530,7 @@ def focus_source_editor_window(source_path: Path) -> bool:
         wintypes.LPARAM,
     )
     matched: int | None = None
+    notepad_candidates: list[int] = []
     vscode_candidates: list[int] = []
 
     @callback_type
@@ -224,18 +539,14 @@ def focus_source_editor_window(source_path: Path) -> bool:
         if matched is not None:
             return False
         title = _window_text(hwnd)
-        if "notepad3" in title.casefold() and title_matches_source_path(
-            title,
-            source_path,
-        ):
-            matched = int(hwnd)
-            return False
+        if "notepad3" in title.casefold():
+            notepad_candidates.append(int(hwnd))
         if "visual studio code" in title.casefold():
             vscode_candidates.append(int(hwnd))
         return True
 
     user32.EnumWindows(callback, 0)
-    if matched is None:
+    if prefer_vscode:
         expected = source_path.resolve(strict=False).as_posix().casefold()
         for hwnd in vscode_candidates:
             candidate = _vscode_document_path(hwnd)
@@ -246,6 +557,29 @@ def focus_source_editor_window(source_path: Path) -> bool:
             ):
                 matched = hwnd
                 break
+    else:
+        matched = next(
+            (
+                hwnd
+                for hwnd in notepad_candidates
+                if title_matches_source_path(
+                    _window_text(hwnd),
+                    source_path,
+                )
+            ),
+            None,
+        )
+        if matched is None:
+            expected = source_path.resolve(strict=False).as_posix().casefold()
+            for hwnd in vscode_candidates:
+                candidate = _vscode_document_path(hwnd)
+                if (
+                    candidate is not None
+                    and candidate.resolve(strict=False).as_posix().casefold()
+                    == expected
+                ):
+                    matched = hwnd
+                    break
     if matched is None:
         return False
     # Preserve maximized/fullscreen windows. Only restore if minimized.
@@ -692,15 +1026,24 @@ def _vscode_uia_state(
                     "EditControl",
                 }
                 is_monaco = "monaco-editor" in class_name
-                if not (is_editor_control or is_monaco):
-                    continue
                 rect = control.BoundingRectangle
                 width = int(rect.right - rect.left)
                 height = int(rect.bottom - rect.top)
+                is_editor_pane = (
+                    control_type == "GroupControl"
+                    and "monaco-split-view2" in class_name
+                    and "vertical" in class_name
+                    and 300 <= width < 1000
+                    and height >= 300
+                )
+                if not (is_editor_control or is_monaco or is_editor_pane):
+                    continue
                 if width < 280 or height < 120:
                     continue
                 folded_name = name.casefold()
                 score = 0
+                if is_editor_pane:
+                    score += 20
                 if control_type == "EditControl":
                     score += 4
                 if "monaco-editor" in class_name:
@@ -777,25 +1120,14 @@ def vscode_line_screen_point(
     hwnd = _foreground_hwnd()
     if not hwnd or "visual studio code" not in _window_text(hwnd).casefold():
         return None
-    caret = _gui_thread_caret(hwnd)
-    if caret is None:
-        return None
     status_position, editor_rect = _vscode_uia_state(hwnd)
     if status_position is None or editor_rect is None:
         return None
-    caret = CaretInfo(
-        source="VSCode status bar",
-        screen_x=caret.screen_x,
-        screen_y=caret.screen_y,
-        line=status_position[0],
-        column=status_position[1],
-        window_title=caret.window_title,
-    )
-    return vscode_line_point_from_caret(
-        caret,
-        editor_rect,
-        line_number,
-        column,
+    left, top, right, bottom = editor_rect
+    margin = 20
+    return (
+        left + min(80, max(margin, (right - left) // 8)),
+        top + max(margin, (bottom - top) // 2),
     )
 
 

@@ -1,10 +1,43 @@
+# Python
 __pycache__/
 *.py[cod]
+*.pyo
 .venv/
 .venv-app/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Packaging
+build/
+dist/
+*.spec
+*.exe
+
+# Local configuration and secrets
+.env
+.env.*
+*.pem
+*.key
+
+# Runtime output
 *.log
+logs/
+backups/
+verified/
+
+# Local development notes
+HANDOFF.md
+
+# Editors and operating systems
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Screenshots and temporary QA files
 ui.png
 settings.png
-window.png
+window*.png
 desktop.png
-.pytest_cache/
+*.tmp

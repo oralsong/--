@@ -7,8 +7,7 @@ if (-not (Test-Path -LiteralPath $Python)) {
     python -m venv (Join-Path $Root ".venv-app")
 }
 
-& $Python -m pip install -r (Join-Path $Root "requirements.txt")
-& $Python -m pip install pyinstaller
+& $Python -m pip install -r (Join-Path $Root "requirements-dev.txt")
 & $Python -m PyInstaller `
     --noconfirm `
     --clean `

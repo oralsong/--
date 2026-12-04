@@ -21,9 +21,11 @@ from taskpilot.agent import (
     backup_source_attachments,
     compact_code_spacing,
     compact_parenthesis_spacing,
+    common_source_root,
     contains_human_code_block,
     completed_closing_line_after_block,
     contradicts_explicit_inclusive_threshold,
+    current_source_snapshot,
     current_source_validation_line,
     classify_active_source_file,
     classify_trusted_active_source_file,
@@ -31,6 +33,8 @@ from taskpilot.agent import (
     editor_source_diff,
     fallback_source_comment,
     extra_closing_line_after_block,
+    human_code_block_similarity,
+    HIDDEN_CONSOLE_CREATIONFLAGS,
     PauseInterrupted,
     PauseController,
     infer_replace_delete_count,
@@ -40,6 +44,7 @@ from taskpilot.agent import (
     is_editor_positioning_click,
     is_file_open_dialog,
     is_routine_identity_request,
+    javascript_syntax_error,
     locate_editor_target_line,
     map_source_line_to_editor,
     map_editor_line_to_source,
@@ -47,30 +52,40 @@ from taskpilot.agent import (
     source_attachment_for_active_document,
     source_attachment_for_active_path,
     source_rejection_should_pause,
+    source_editing_guard_required,
     source_caret_can_align,
     source_text_digest,
     normalize_code_edit_text,
     normalize_structured_indentation,
     normalize_source_comment,
     normalize_visual_code_lines,
+    path_tail_match_score,
     plan_item_source_lines,
     point_in_window,
     preferred_editor_for_source,
+    preferred_initial_source_attachment,
     resolve_source_line,
     resolve_source_edit_target,
+    sanitize_generated_javascript,
     source_task_requires_bug_comments,
     source_task_requires_comments,
+    SourceLinePacer,
+    VSCodeAutomationSettings,
     structured_line_mismatches,
+    structured_todo_replacement_bounds,
     supported_editor_is_active,
     text_contains_chinese,
 )
 from taskpilot.caret import (
     CaretInfo,
     EditorDocumentInfo,
+    VSCodeExplorerItem,
+    VSCodeExplorerState,
     detect_editor_caret,
     parse_vscode_status_text,
     title_matches_source_path,
     vscode_line_point_from_caret,
+    vscode_line_screen_point,
 )
 from taskpilot.config import AppConfig, SettingsStore, TaskStateStore
 from taskpilot.model import (
@@ -78,12 +93,21 @@ from taskpilot.model import (
     humanize_structured_code,
     missing_structured_edit_lines,
     missing_todo_source_attachments,
+    missing_required_structured_lines,
     ModelClient,
+    numbered_source_for_prompt,
     PlannedEdit,
     TaskPlan,
     parse_decision,
     parse_plan,
+    parse_next_source_edit,
+    replacement_inside_todo_section,
+    structured_block_end_line,
+    todo_section_bounds,
+    todo_section_bounds_list,
+    todo_section_bounds_for_line,
     todo_placeholder_line,
+    todo_placeholder_is_filled,
 )
 from taskpilot.screen import ScreenFrame
 from taskpilot.tasks import (
@@ -96,6 +120,11 @@ from taskpilot.tasks import (
     task_folder_signature,
 )
 from taskpilot.ui.main_window import MainWindow
+from taskpilot.ui.run_indicator import (
+    RUNNING_COLOR,
+    STOPPED_COLOR,
+    indicator_color,
+)
 from taskpilot.wininput import (
     ScreenBounds,
     WindowsInput,
@@ -200,6 +229,73 @@ class MousePathTests(unittest.TestCase):
             keyboard.press_repeat("left", 2)
         self.assertEqual(left_downs, [(0x25, True)] * 2)
 
+    def test_shift_selection_spans_whole_block(self) -> None:
+        keyboard = WindowsInput("自然")
+        events: list[tuple[str, int]] = []
+        keyboard._key_down = (
+            lambda vk, extended=False: events.append(("down", vk))
+        )
+        keyboard._key_up = (
+            lambda vk, extended=False: events.append(("up", vk))
+        )
+        keyboard.press_repeat = (
+            lambda key, count, pause_callback=None: events.append(
+                (key, count)
+            )
+        )
+        keyboard.select_lines_down(3)
+        self.assertEqual(events[0], ("down", 0x10))
+        self.assertIn(("down", 3), events)
+        self.assertIn(("end", 1), events)
+        self.assertEqual(events[-1], ("up", 0x10))
+
+    def test_structured_block_detection_includes_original_closer(self) -> None:
+        lines = [
+            "if(p==='/api/customers'&&method==='POST'){",
+            "  // >>> TODO <<<",
+            "  return send(res,501,{ok:false});",
+            "}",
+            "return serveStatic(req,res,p);",
+        ]
+        replacement = (
+            "if(p==='/api/customers'&&method==='POST'){\n"
+            "  const body=await readBody(req);\n"
+            "  return send(res,201,{ok:true});\n"
+            "}"
+        )
+        self.assertEqual(
+            structured_block_end_line(
+                lines,
+                1,
+                lines[0],
+                replacement,
+            ),
+            4,
+        )
+
+    def test_todo_section_extracts_only_the_marked_body(self) -> None:
+        lines = [
+            "if(p==='/api/customers'&&method==='POST'){",
+            "  // >>> 在此处开始编写 TODO-1 的后台接口代码 <<<",
+            "  return send(res,501,{ok:false});",
+            "  // >>> TODO-1 后台接口代码结束 <<<",
+            "}",
+        ]
+        replacement = (
+            "if(p==='/api/customers'&&method==='POST'){\n"
+            "  const body=await readBody(req);\n"
+            "  return send(res,201,{ok:true});\n"
+            "}"
+        )
+        self.assertEqual(todo_section_bounds(lines), (2, 4))
+        self.assertEqual(
+            replacement_inside_todo_section(lines, 2, replacement),
+            (
+                "  const body=await readBody(req);\n"
+                "  return send(res,201,{ok:true});"
+            ),
+        )
+
     def test_comma_separated_modifier_combo_is_pressed_modifier_first(self) -> None:
         keyboard = WindowsInput("自然")
         events = []
@@ -282,6 +378,61 @@ class HotkeyTests(unittest.TestCase):
             window.restart_hotkey_var.get(),
             "Ctrl+Alt+R",
         )
+
+
+class SourceWritingPaceTests(unittest.TestCase):
+    def test_source_rest_starts_after_three_to_five_lines(self) -> None:
+        class FakeRandom:
+            def __init__(self) -> None:
+                self.limits = iter([3, 4, 5])
+                self.delays = iter([10.0, 15.5, 20.0])
+
+            def randint(self, _start: int, _end: int) -> int:
+                return next(self.limits)
+
+            def uniform(self, _start: float, _end: float) -> float:
+                return next(self.delays)
+
+        pacer = SourceLinePacer(FakeRandom())
+        pacer.mark_line()
+        pacer.mark_line()
+        self.assertIsNone(pacer.take_due_rest())
+        pacer.mark_line()
+        self.assertEqual(pacer.take_due_rest(), (3, 10.0))
+        for _ in range(4):
+            pacer.mark_line()
+        self.assertEqual(pacer.take_due_rest(), (4, 15.5))
+
+    def test_source_click_guard_stops_after_structured_edits(self) -> None:
+        plan = TaskPlan(
+            goal="补全源码",
+            planned_edits=["补全 TODO", "运行验证"],
+            edits=[
+                PlannedEdit(
+                    "frontend\\app.js",
+                    1,
+                    "TODO",
+                    "done",
+                )
+            ],
+        )
+        self.assertFalse(
+            source_editing_guard_required(
+                True,
+                True,
+                plan,
+                True,
+            )
+        )
+        self.assertTrue(
+            source_editing_guard_required(
+                True,
+                True,
+                plan,
+                False,
+            )
+        )
+
 
 class PauseTests(unittest.TestCase):
     def test_plan_item_line_numbers_are_extracted(self) -> None:
@@ -420,6 +571,80 @@ class PauseTests(unittest.TestCase):
             source_text_digest("class A { int x; }"),
         )
 
+    def test_javascript_syntax_check_rejects_duplicate_closers(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            valid = root / "valid.js"
+            valid.write_text("function run(){return true;}\n", encoding="utf-8")
+            invalid = root / "invalid.js"
+            invalid.write_text(
+                "function run(){return true;}\n))\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(javascript_syntax_error(valid), "")
+            self.assertIn("SyntaxError", javascript_syntax_error(invalid))
+
+    def test_javascript_syntax_check_retries_transient_exit(self) -> None:
+        path = Path("app.js")
+        transient = SimpleNamespace(
+            returncode=3221225786,
+            stdout="",
+            stderr="",
+        )
+        valid = SimpleNamespace(returncode=0, stdout="", stderr="")
+        with (
+            patch(
+                "taskpilot.agent.subprocess.run",
+                side_effect=[transient, valid],
+            ) as run,
+            patch("taskpilot.agent.time.sleep"),
+        ):
+            self.assertEqual(javascript_syntax_error(path), "")
+        self.assertEqual(run.call_count, 2)
+        for call in run.call_args_list:
+            self.assertEqual(
+                call.kwargs.get("creationflags"),
+                HIDDEN_CONSOLE_CREATIONFLAGS,
+            )
+
+    def test_javascript_syntax_check_retries_transient_syntax_error(self) -> None:
+        path = Path("server.js")
+        transient = SimpleNamespace(
+            returncode=1,
+            stdout="",
+            stderr="SyntaxError: Unexpected identifier 'record'",
+        )
+        valid = SimpleNamespace(returncode=0, stdout="", stderr="")
+        with (
+            patch(
+                "taskpilot.agent.subprocess.run",
+                side_effect=[transient, valid],
+            ) as run,
+            patch("taskpilot.agent.time.sleep") as sleep,
+        ):
+            self.assertEqual(javascript_syntax_error(path), "")
+        self.assertEqual(run.call_count, 2)
+        sleep.assert_called_once_with(0.6)
+
+    def test_generated_javascript_cleans_common_editor_tail_errors(self) -> None:
+        generated = (
+            "if(btnSave)\n"
+            "{\n"
+            "  const phone=phoneInput.ariaValueMax.trim();\n"
+            "  btnSave.ariaChecked=true;\n"
+            "  btnSave.addEventListener('click',handleSave);\n"
+            "})\n"
+            "}\n"
+        )
+        cleaned = sanitize_generated_javascript(generated)
+        self.assertNotIn("ariaValueMax", cleaned)
+        self.assertNotIn("ariaChecked", cleaned)
+        self.assertIn("phoneInput.value.trim()", cleaned)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "cleaned.js"
+            path.write_text(cleaned, encoding="utf-8")
+            self.assertEqual(javascript_syntax_error(path), "")
+
     def test_replacement_validation_uses_current_editor_text(self) -> None:
         original = "class A {\n  int value = 1;\n}"
         current = "class A {\n  int value = Math.absdLeft;\n}"
@@ -557,6 +782,14 @@ class PauseTests(unittest.TestCase):
         self.assertIsNotNone(fallback)
         assert fallback is not None
         self.assertEqual(fallback.name.casefold(), "code.exe")
+        with patch.object(Path, "is_file", return_value=True):
+            existing_vscode = preferred_editor_for_source(
+                Path("server.js"),
+                prefer_vscode=True,
+            )
+        self.assertIsNotNone(existing_vscode)
+        assert existing_vscode is not None
+        self.assertEqual(existing_vscode.name.casefold(), "code.exe")
 
     def test_structured_edit_switches_to_the_exact_target_file(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -571,6 +804,7 @@ class PauseTests(unittest.TestCase):
                 dry_run=False,
                 event_queue=queue.Queue(),
             )
+            keyboard = WindowsInput("自然")
             other = EditorDocumentInfo(
                 "notepad3",
                 "server.js",
@@ -589,17 +823,169 @@ class PauseTests(unittest.TestCase):
                     side_effect=[other, matching],
                 ),
                 patch(
+                    "taskpilot.agent.editor_window_is_open",
+                    return_value=False,
+                ),
+                patch(
                     "taskpilot.agent.open_source_in_editor",
                     return_value="Notepad3.exe",
                 ) as opener,
                 patch(
                     "taskpilot.agent.focus_source_editor_window",
-                    return_value=True,
+                    side_effect=[False, True],
                 ),
                 patch.object(runner.stop_event, "wait", return_value=False),
             ):
-                self.assertTrue(runner._ensure_structured_source_file(target))
-        opener.assert_called_once_with(target)
+                self.assertTrue(
+                    runner._ensure_structured_source_file(target, keyboard)
+                )
+        opener.assert_called_once_with(target, prefer_vscode=False)
+
+    def test_structured_edit_reuses_background_vscode_target(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            target = root / "backend" / "server.js"
+            target.parent.mkdir(parents=True)
+            target.write_text("// server\n", encoding="utf-8")
+            runner = DesktopAgentRunner(
+                task_path=root / "task.txt",
+                config=AppConfig(task_folder=directory),
+                api_key="test-key",
+                dry_run=False,
+                event_queue=queue.Queue(),
+            )
+            keyboard = WindowsInput("自然")
+            other = EditorDocumentInfo(
+                "vscode",
+                "欢迎",
+                None,
+                "欢迎",
+            )
+            matching = EditorDocumentInfo(
+                "vscode",
+                target.name,
+                target,
+                target.name,
+            )
+            with (
+                patch(
+                    "taskpilot.agent.foreground_editor_document",
+                    side_effect=[other, matching],
+                ),
+                patch(
+                    "taskpilot.agent.editor_window_is_open",
+                    return_value=True,
+                ),
+                patch.object(
+                    runner,
+                    "_switch_vscode_source_via_explorer",
+                    return_value=False,
+                ),
+                patch(
+                    "taskpilot.agent.focus_source_editor_window",
+                    return_value=True,
+                ),
+                patch("taskpilot.agent.open_source_in_editor") as opener,
+                patch.object(runner.stop_event, "wait", return_value=False),
+            ):
+                self.assertTrue(
+                    runner._ensure_structured_source_file(target, keyboard)
+                )
+        opener.assert_not_called()
+
+    def test_vscode_explorer_click_expands_folder_then_selects_file(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            target = root / "backend" / "tests" / "api.test.js"
+            target.parent.mkdir(parents=True)
+            target.write_text("// test\n", encoding="utf-8")
+            runner = DesktopAgentRunner(
+                task_path=root / "task.txt",
+                config=AppConfig(task_folder=directory),
+                api_key="test-key",
+                dry_run=False,
+                event_queue=queue.Queue(),
+            )
+            keyboard = WindowsInput("自然")
+            clicks: list[tuple[int, int]] = []
+            keyboard.click = lambda x, y: clicks.append((x, y))
+            collapsed = VSCodeExplorerState(
+                window_handle=1,
+                activator_point=(20, 80),
+                tree_center=(150, 400),
+                items=(
+                    VSCodeExplorerItem(
+                        path=target.parent,
+                        screen_point=(150, 200),
+                        is_folder=True,
+                        expanded=False,
+                    ),
+                ),
+            )
+            expanded = VSCodeExplorerState(
+                window_handle=1,
+                activator_point=(20, 80),
+                tree_center=(150, 400),
+                items=(
+                    VSCodeExplorerItem(
+                        path=target.parent,
+                        screen_point=(150, 200),
+                        is_folder=True,
+                        expanded=True,
+                    ),
+                    VSCodeExplorerItem(
+                        path=target,
+                        screen_point=(150, 220),
+                        is_folder=False,
+                        expanded=False,
+                    ),
+                ),
+            )
+            matching = EditorDocumentInfo(
+                "vscode",
+                target.name,
+                target,
+                target.name,
+            )
+            with (
+                patch(
+                    "taskpilot.agent.focus_vscode_window",
+                    return_value=1,
+                ),
+                patch(
+                    "taskpilot.agent.read_vscode_explorer_state",
+                    side_effect=[collapsed, expanded, expanded],
+                ),
+                patch(
+                    "taskpilot.agent.foreground_editor_document",
+                    return_value=matching,
+                ),
+                patch(
+                    "taskpilot.agent.window_title_for_handle",
+                    return_value=(
+                        "api.test.js - 01-BS模式 - Visual Studio Code"
+                    ),
+                ),
+                patch.object(runner.stop_event, "wait", return_value=False),
+            ):
+                self.assertTrue(
+                    runner._switch_vscode_source_via_explorer(
+                        keyboard,
+                        target,
+                    )
+                )
+        self.assertEqual(clicks, [(150, 200), (150, 220)])
+
+    def test_vscode_explorer_path_tail_tolerates_mojibake_root(self) -> None:
+        target = Path(
+            r"C:\Users\example\Desktop\task\01-BS模式"
+            r"\backend\tests\api.test.js"
+        )
+        scanned = Path(
+            r"C:\Users\example\Desktop\task\01-BSģʽ"
+            r"\backend\tests\api.test.js"
+        )
+        self.assertGreaterEqual(path_tail_match_score(scanned, target), 3)
 
     def test_pause_blocks_until_resumed(self) -> None:
         controller = PauseController()
@@ -909,7 +1295,7 @@ class PauseTests(unittest.TestCase):
         self.assertEqual(languages, [False, True])
 
     def test_task_folder_open_uses_the_exact_folder_path(self) -> None:
-        folder = Path(r"C:\Users\win11\Desktop\task\java")
+        folder = Path(r"C:\Users\example\Desktop\task\java")
         with patch("taskpilot.wininput.os.startfile") as startfile:
             open_folder_in_explorer(folder)
         startfile.assert_called_once_with(str(folder))
@@ -1024,7 +1410,7 @@ class PauseTests(unittest.TestCase):
         )
         self.assertEqual(typed, ["// BUG: boundary is off by one"])
 
-    def test_source_range_execution_inserts_validated_comment(self) -> None:
+    def test_source_range_execution_never_inserts_comment(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             task_path = Path(directory) / "task.txt"
             task_path.write_text("修复 bug 并标注注释", encoding="utf-8")
@@ -1099,12 +1485,11 @@ class PauseTests(unittest.TestCase):
                 patch("taskpilot.agent.time.sleep"),
             ):
                 inserted = runner._execute(decision, frame, keyboard, True)
-        self.assertTrue(inserted)
+        self.assertFalse(inserted)
         self.assertEqual(
             calls,
             [
                 ("replace", 31, 2, "<", 31),
-                ("comment", "// BUG: loop boundary is off by one", 32),
             ],
         )
         self.assertEqual(repeats, [("down", 1)])
@@ -1321,9 +1706,13 @@ class PauseTests(unittest.TestCase):
                 return False
 
             runner._execute = fake_execute
-            runner._ensure_structured_source_file = lambda _path: True
+            runner._ensure_structured_source_file = (
+                lambda _path, _keyboard: True
+            )
+            runner._ensure_structured_input_focus = lambda *_args: True
+            runner._wait_if_paused = lambda: None
             runner._type_structured_remainder = (
-                lambda _keyboard, _replacement: None
+                lambda _keyboard, _replacement, *_args: None
             )
             frame = ScreenFrame(
                 jpeg=b"",
@@ -1421,9 +1810,12 @@ class PauseTests(unittest.TestCase):
                 return False
 
             runner._execute = fake_execute
-            runner._ensure_structured_source_file = lambda _path: True
+            runner._ensure_structured_source_file = (
+                lambda _path, _keyboard: True
+            )
+            runner._ensure_structured_input_focus = lambda *_args: True
             runner._type_structured_remainder = (
-                lambda _keyboard, _replacement: None
+                lambda _keyboard, _replacement, *_args: None
             )
             frame = ScreenFrame(
                 jpeg=b"",
@@ -1456,6 +1848,244 @@ class PauseTests(unittest.TestCase):
         self.assertIn("return send(res,201,data);", updated)
         self.assertEqual(plan.completed_indices, {1})
 
+    def test_structured_edit_replaces_only_todo_marked_body(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            task_path = root / "task.txt"
+            task_path.write_text("补全后台接口", encoding="utf-8")
+            source = root / "backend" / "server.js"
+            source.parent.mkdir()
+            source.write_text(
+                "async function handle(req,res){\n"
+                "  if(p==='/api/customers'&&method==='POST'){\n"
+                "    // >>> 在此处开始编写 TODO-1 的后台接口代码 <<<\n"
+                "    return send(res,501,{ok:false});\n"
+                "    // >>> TODO-1 后台接口代码结束 <<<\n"
+                "  }\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            content = read_task(task_path)
+            runner = DesktopAgentRunner(
+                task_path=task_path,
+                config=AppConfig(task_folder=directory),
+                api_key="test-key",
+                dry_run=False,
+                event_queue=queue.Queue(),
+            )
+            plan = TaskPlan(
+                goal="补全后台接口",
+                planned_edits=["补全 POST /api/customers"],
+                edits=[
+                    PlannedEdit(
+                        "backend\\server.js",
+                        3,
+                        "// >>> 在此处开始编写 TODO-1 的后台接口代码 <<<",
+                        (
+                            "  const body=await readBody(req);\n"
+                            "  return send(res,201,{data:body});"
+                        ),
+                        "",
+                        auto_comment=False,
+                    )
+                ],
+            )
+            keyboard = WindowsInput("自然")
+            keyboard.press_combo = lambda _keys: None
+            captured: list[tuple[int, int, str]] = []
+            runner._ensure_structured_source_file = (
+                lambda _path, _keyboard: True
+            )
+            runner._ensure_structured_input_focus = lambda *_args: True
+            runner._wait_if_paused = lambda: None
+            runner._type_structured_remainder = (
+                lambda _keyboard, _replacement, *_args: None
+            )
+
+            def replace_section(
+                _keyboard,
+                _path,
+                start_line,
+                end_line,
+                replacement,
+            ):
+                captured.append((start_line, end_line, replacement))
+                lines = source.read_text(encoding="utf-8").splitlines()
+                lines[start_line:end_line - 1] = replacement.splitlines()
+                source.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+            runner._replace_todo_section = replace_section
+            frame = ScreenFrame(
+                jpeg=b"",
+                image_width=100,
+                image_height=100,
+                bounds=ScreenBounds(0, 0, 100, 100),
+            )
+            with patch(
+                "taskpilot.agent.foreground_window_title",
+                return_value="server.js - Visual Studio Code",
+            ):
+                applied, errors = runner._apply_structured_source_edits(
+                    content,
+                    plan,
+                    keyboard,
+                    frame,
+                )
+            updated = source.read_text(encoding="utf-8")
+        self.assertEqual(errors, [])
+        self.assertEqual(applied, 1)
+        self.assertEqual(captured[0][0:2], (3, 5))
+        self.assertIn("const body=await readBody(req);", captured[0][2])
+        self.assertIn(">>> 在此处开始编写 TODO-1", updated)
+        self.assertIn(">>> TODO-1 后台接口代码结束", updated)
+        self.assertIn("return send(res,201,{data:body});", updated)
+        self.assertNotIn("return send(res,501", updated)
+
+    def test_partial_todo_edits_preserve_existing_user_code(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            task_path = root / "task.txt"
+            task_path.write_text("修正前端保存逻辑", encoding="utf-8")
+            source = root / "frontend" / "js" / "app.js"
+            source.parent.mkdir(parents=True)
+            source.write_text(
+                "function save() {\n"
+                "  // >>> 在此处开始编写 TODO-1 的前端代码 <<<\n"
+                "  const phone=document.getElementById('phone');\n"
+                "  phoneError.hidden=false;\n"
+                "  phoneError.hidden=true;\n"
+                "  // >>> TODO-1 前端代码结束 <<<\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            content = read_task(task_path)
+            runner = DesktopAgentRunner(
+                task_path=task_path,
+                config=AppConfig(task_folder=directory),
+                api_key="test-key",
+                dry_run=False,
+                event_queue=queue.Queue(),
+            )
+            plan = TaskPlan(
+                goal="修正前端保存逻辑",
+                planned_edits=["修正校验显示", "修正校验隐藏", "已满足项"],
+            )
+            keyboard = WindowsInput("自然")
+            keyboard.press_combo = lambda _keys: None
+            snapshots: list[str] = []
+
+            class DynamicClient:
+                def create_next_source_edit(
+                    self,
+                    _content,
+                    current_source,
+                    _plan,
+                ):
+                    snapshots.append(current_source)
+                    if "phoneError.hidden=false;" in current_source:
+                        return (
+                            1,
+                            PlannedEdit(
+                                r"frontend\js\app.js",
+                                4,
+                                "phoneError.hidden=false;",
+                                "phoneError.classList.add('show');",
+                                "",
+                                auto_comment=False,
+                            ),
+                        )
+                    if "phoneError.hidden=true;" in current_source:
+                        return (
+                            2,
+                            PlannedEdit(
+                                r"frontend\js\app.js",
+                                5,
+                                "phoneError.hidden=true;",
+                                "phoneError.classList.remove('show');",
+                                "",
+                                auto_comment=False,
+                            ),
+                        )
+                    if "phoneError.classList.remove('show');" in current_source:
+                        return (3, None)
+                    return None
+
+            dynamic_client = DynamicClient()
+
+            def fake_execute(decision, _frame, _keyboard, _source_mode):
+                line_number = int(decision.action.number("line_number"))
+                lines = source.read_text(encoding="utf-8").splitlines()
+                replacement = decision.action.raw.get(
+                    "full_text",
+                    decision.action.text("text"),
+                )
+                lines[line_number - 1] = lines[line_number - 1].replace(
+                    decision.action.text("old_text"),
+                    replacement,
+                )
+                source.write_text("\n".join(lines) + "\n", encoding="utf-8")
+                return False
+
+            runner._execute = fake_execute
+            runner._ensure_structured_source_file = (
+                lambda _path, _keyboard: True
+            )
+            runner._ensure_structured_input_focus = lambda *_args: True
+            runner._wait_if_paused = lambda: None
+            runner._wait_source_line_rest_if_due = lambda: None
+            runner._type_structured_remainder = (
+                lambda _keyboard, _replacement, *_args: None
+            )
+            runner._position_editor_at_line = (
+                lambda _keyboard, line, column: CaretInfo(
+                    source="VSCode status bar",
+                    screen_x=700,
+                    screen_y=300,
+                    line=line,
+                    column=column,
+                )
+            )
+            frame = ScreenFrame(
+                jpeg=b"",
+                image_width=100,
+                image_height=100,
+                bounds=ScreenBounds(0, 0, 100, 100),
+            )
+            with (
+                patch(
+                    "taskpilot.agent.foreground_window_title",
+                    return_value="app.js - Visual Studio Code",
+                ),
+                patch(
+                    "taskpilot.agent.javascript_syntax_error",
+                    return_value="",
+                ),
+                patch(
+                    "taskpilot.agent.structured_line_mismatches",
+                    return_value=[],
+                ),
+            ):
+                applied, errors = runner._apply_structured_source_edits(
+                    content,
+                    plan,
+                    keyboard,
+                    frame,
+                    dynamic_client,
+                )
+            updated = source.read_text(encoding="utf-8")
+
+        self.assertEqual(errors, [])
+        self.assertEqual(applied, 2)
+        self.assertIn("const phone=document.getElementById('phone');", updated)
+        self.assertIn("phoneError.classList.add('show');", updated)
+        self.assertIn("phoneError.classList.remove('show');", updated)
+        self.assertNotIn("phoneError.hidden=false;", updated)
+        self.assertNotIn("phoneError.hidden=true;", updated)
+        self.assertEqual(len(snapshots), 3)
+        self.assertIn("phoneError.classList.add('show');", snapshots[1])
+        self.assertIn("phoneError.hidden=true;", snapshots[1])
+        self.assertEqual(plan.completed_indices, {1, 2, 3})
+
     def test_structured_remainder_is_typed_one_code_line_at_a_time(self) -> None:
         runner = DesktopAgentRunner(
             task_path=Path("task.txt"),
@@ -1483,35 +2113,222 @@ class PauseTests(unittest.TestCase):
             "}\n"
             "return send(res, 201, body);"
         )
-        with patch.object(runner.stop_event, "wait", return_value=False):
+        line_reads = iter([
+            (79, 1),
+            (80, 5),
+            (80, 1),
+            (81, 3),
+            (81, 1),
+            (82, 3),
+            (82, 1),
+        ])
+        def read_caret() -> CaretInfo:
+            line, column = next(line_reads)
+            return CaretInfo(
+                "VSCode status bar",
+                0,
+                0,
+                line=line,
+                column=column,
+            )
+        with (
+            patch.object(runner.stop_event, "wait", return_value=False),
+            patch(
+                "taskpilot.agent.foreground_window_title",
+                return_value="server.js - Visual Studio Code",
+            ),
+            patch(
+                "taskpilot.agent.detect_editor_caret",
+                side_effect=read_caret,
+            ),
+        ):
             runner._type_structured_remainder(keyboard, replacement)
         self.assertEqual(
             actions,
             [
                 ("combo", "esc"),
-                ("press", ("enter", 1)),
-                ("combo", "home"),
-                ("combo", "shift+home"),
-                ("combo", "backspace"),
-                ("combo", "esc"),
-                ("type", "  return send(res, 400);"),
                 ("combo", "esc"),
                 ("press", ("enter", 1)),
-                ("combo", "home"),
-                ("combo", "shift+home"),
-                ("combo", "backspace"),
+                ("combo", "esc"),
+                ("type", "return send(res, 400);"),
+                ("combo", "esc"),
+                ("combo", "esc"),
+                ("press", ("enter", 1)),
                 ("combo", "esc"),
                 ("type", "}"),
                 ("combo", "esc"),
+                ("combo", "esc"),
                 ("press", ("enter", 1)),
-                ("combo", "home"),
-                ("combo", "shift+home"),
-                ("combo", "backspace"),
                 ("combo", "esc"),
                 ("type", "return send(res, 201, body);"),
                 ("combo", "esc"),
             ],
         )
+
+    def test_vscode_newline_retries_until_line_advances(self) -> None:
+        runner = DesktopAgentRunner(
+            task_path=Path("task.txt"),
+            config=AppConfig(),
+            api_key="test-key",
+            dry_run=False,
+            event_queue=queue.Queue(),
+        )
+        keyboard = WindowsInput("自然")
+        enters: list[tuple[str, int]] = []
+        keyboard.press_combo = lambda _keys: None
+        keyboard.press_repeat = (
+            lambda key, count, pause_callback=None: enters.append((key, count))
+        )
+        reads = iter([
+            CaretInfo("VSCode status bar", 0, 0, line=10, column=1),
+            CaretInfo("VSCode status bar", 0, 0, line=11, column=1),
+        ])
+        with (
+            patch.object(runner.stop_event, "wait", return_value=False),
+            patch(
+                "taskpilot.agent.detect_editor_caret",
+                side_effect=lambda: next(reads),
+            ),
+        ):
+            next_line = runner._press_verified_editor_newline(
+                keyboard,
+                10,
+            )
+        self.assertEqual(next_line, (11, 1))
+        self.assertEqual(enters, [("enter", 1), ("enter", 1)])
+
+    def test_vscode_newline_falls_back_to_insert_line_below(self) -> None:
+        runner = DesktopAgentRunner(
+            task_path=Path("task.txt"),
+            config=AppConfig(),
+            api_key="test-key",
+            dry_run=False,
+            event_queue=queue.Queue(),
+        )
+        keyboard = WindowsInput("自然")
+        combos: list[str] = []
+        enters: list[tuple[str, int]] = []
+        keyboard.press_combo = lambda keys: combos.append(keys)
+        keyboard.press_repeat = (
+            lambda key, count, pause_callback=None: enters.append((key, count))
+        )
+        reads = iter([
+            CaretInfo("VSCode status bar", 0, 0, line=100, column=46),
+            CaretInfo("VSCode status bar", 0, 0, line=100, column=46),
+            CaretInfo("VSCode status bar", 0, 0, line=100, column=46),
+            CaretInfo("VSCode status bar", 0, 0, line=101, column=1),
+        ])
+        with (
+            patch.object(runner.stop_event, "wait", return_value=False),
+            patch(
+                "taskpilot.agent.foreground_window_title",
+                return_value="server.js - Visual Studio Code",
+            ),
+            patch(
+                "taskpilot.agent.detect_editor_caret",
+                side_effect=lambda: next(reads),
+            ),
+        ):
+            next_line = runner._press_verified_editor_newline(
+                keyboard,
+                100,
+            )
+        self.assertEqual(next_line, (101, 1))
+        self.assertEqual(enters, [("enter", 1), ("enter", 1), ("enter", 1)])
+        self.assertEqual(combos.count("ctrl+enter"), 1)
+
+    def test_structured_input_refocuses_target_file(self) -> None:
+        runner = DesktopAgentRunner(
+            task_path=Path("task.txt"),
+            config=AppConfig(),
+            api_key="test-key",
+            dry_run=False,
+            event_queue=queue.Queue(),
+        )
+        keyboard = WindowsInput("自然")
+        with (
+            patch(
+                "taskpilot.agent.foreground_window_title",
+                side_effect=[
+                    "ChatGPT",
+                    "server.js - Visual Studio Code",
+                ],
+            ),
+            patch(
+                "taskpilot.agent.editor_window_is_open",
+                return_value=True,
+            ),
+            patch(
+                "taskpilot.agent.focus_source_editor_window",
+                return_value=True,
+            ) as focus,
+            patch.object(runner.stop_event, "wait", return_value=False),
+        ):
+            self.assertTrue(
+                runner._ensure_structured_input_focus(
+                    keyboard,
+                    Path("server.js"),
+                )
+            )
+        focus.assert_called_once()
+
+    def test_todo_section_replacement_keeps_markers(self) -> None:
+        runner = DesktopAgentRunner(
+            task_path=Path("task.txt"),
+            config=AppConfig(),
+            api_key="test-key",
+            dry_run=False,
+            event_queue=queue.Queue(),
+        )
+        keyboard = WindowsInput("自然")
+        actions: list[tuple[str, object]] = []
+        keyboard.press_combo = lambda keys: actions.append(("combo", keys))
+        keyboard.select_lines_down = (
+            lambda count, pause_callback=None, include_line_end=True: actions.append(
+                ("select", (count, include_line_end))
+            )
+        )
+        keyboard.type_text = (
+            lambda text, pause_callback=None, source_edit=False: actions.append(
+                ("type", text)
+            )
+        )
+        carets = iter([
+            CaretInfo("VSCode status bar", 0, 0, line=3, column=1),
+            CaretInfo("VSCode status bar", 0, 0, line=2, column=1),
+        ])
+        typed_remainder: list[tuple[str, Path | None]] = []
+        with (
+            patch.object(
+                runner,
+                "_position_editor_at_line",
+                side_effect=lambda *_args, **_kwargs: next(carets),
+            ),
+            patch(
+                "taskpilot.agent.foreground_window_title",
+                return_value="server.js - Visual Studio Code",
+            ),
+            patch.object(
+                runner,
+                "_type_structured_remainder",
+                side_effect=lambda _keyboard, text, path=None: (
+                    typed_remainder.append((text, path))
+                ),
+            ),
+            patch.object(runner.stop_event, "wait", return_value=False),
+        ):
+            runner._replace_todo_section(
+                keyboard,
+                Path("server.js"),
+                2,
+                5,
+                "  const body=await readBody(req);\n"
+                "  return send(res,201,body);",
+            )
+        self.assertIn(("select", (2, False)), actions)
+        self.assertIn(("combo", "enter"), actions)
+        self.assertIn(("type", "const body=await readBody(req);"), actions)
+        self.assertEqual(typed_remainder[0][1], Path("server.js"))
 
     def test_structured_indentation_is_rebuilt_from_brace_depth(self) -> None:
         source = (
@@ -1614,10 +2431,64 @@ class PauseTests(unittest.TestCase):
                 2,
                 [(1, expected_line)],
             )
-        self.assertIn(("combo", "end"), actions)
-        self.assertIn(("press", ("backspace", 26)), actions)
+        self.assertIn(("combo", "home"), actions)
+        self.assertIn(("combo", "shift+end"), actions)
+        self.assertIn(("combo", "backspace"), actions)
         self.assertIn(("type", expected_line), actions)
         self.assertEqual(actions[-1], ("click", (900, 40)))
+
+    def test_vscode_drift_repair_uses_go_to_line_fallback(self) -> None:
+        runner = DesktopAgentRunner(
+            task_path=Path("task.txt"),
+            config=AppConfig(),
+            api_key="test-key",
+            dry_run=False,
+            event_queue=queue.Queue(),
+        )
+        keyboard = WindowsInput("自然")
+        actions: list[tuple[str, object]] = []
+        keyboard.click = lambda x, y: actions.append(("click", (x, y)))
+        keyboard.press_combo = lambda keys: actions.append(("combo", keys))
+        keyboard.press_repeat = (
+            lambda key, count, pause_callback=None: actions.append(
+                ("press", (key, count))
+            )
+        )
+        keyboard.type_text = (
+            lambda text, pause_callback=None, source_edit=False: actions.append(
+                ("type", text)
+            )
+        )
+        carets = iter(
+            [
+                CaretInfo("VSCode status bar", 700, 300, line=111, column=1),
+                CaretInfo("VSCode status bar", 700, 300, line=111, column=1),
+                CaretInfo("VSCode status bar", 700, 300, line=111, column=1),
+                CaretInfo("VSCode status bar", 700, 300, line=111, column=1),
+                CaretInfo("VSCode status bar", 700, 300, line=57, column=1),
+            ]
+        )
+        with (
+            patch(
+                "taskpilot.agent.editor_line_screen_point",
+                return_value=(700, 300),
+            ),
+            patch(
+                "taskpilot.agent.detect_editor_caret",
+                side_effect=lambda: next(carets),
+            ),
+            patch(
+                "taskpilot.agent.foreground_window_title",
+                return_value="app.js - Visual Studio Code",
+            ),
+            patch.object(runner.stop_event, "wait", return_value=False),
+        ):
+            caret = runner._position_editor_at_line(keyboard, 57)
+        self.assertIsNotNone(caret)
+        assert caret is not None
+        self.assertEqual(caret.line, 57)
+        self.assertIn(("combo", "ctrl+g"), actions)
+        self.assertIn(("type", "57"), actions)
 
     def test_saved_code_block_ignores_inserted_whitespace_only(self) -> None:
         expected = "assert('POST /api/customers ok',done);"
@@ -1633,6 +2504,36 @@ class PauseTests(unittest.TestCase):
                 expected,
             )
         )
+        similar = human_code_block_similarity(
+            "/* file header */\n"
+            "const unrelated=1;\n"
+            "function run() {\n"
+            "  assert('POST /api/customers ok',done);\n"
+            "  btnSave.addEventListener('click',save);\n"
+            "  saveResult.hidden=false;\n"
+            "  saveResult.textContent='保存失败:'+err.message;\n"
+            "}\n",
+            "function run() {\n"
+            "  assert('POST /api/customers ok',done);\n"
+            "  btnSave.addEventListener('click',save);\n"
+            "  saveResult.hidden=false;\n"
+            "  saveResult.textContent='请求异常:'+err.message;\n"
+            "}\n",
+        )
+        self.assertEqual(similar, 1.0)
+        changed_structure = human_code_block_similarity(
+            "function run() {\n"
+            "  assert('POST /api/customers ok',done);\n"
+            "  btnSave.addEventListener('click',save);\n"
+            "  saveResult.hidden=true;\n"
+            "}\n",
+            "function run() {\n"
+            "  assert('POST /api/customers ok',done);\n"
+            "  btnSave.addEventListener('click',save);\n"
+            "  saveResult.hidden=false;\n"
+            "}\n",
+        )
+        self.assertLess(changed_structure, 0.985)
 
     def test_extra_closing_brace_after_structured_block_is_detected(
         self,
@@ -1750,14 +2651,20 @@ class PauseTests(unittest.TestCase):
                 return False
 
             def resume_when_paused() -> None:
-                for _ in range(200):
+                for _ in range(1000):
                     if runner.pause_controller.is_paused():
                         runner.pause_controller.toggle()
                         return
                     time.sleep(0.005)
 
             runner._execute = fake_execute
-            runner._ensure_structured_source_file = lambda _path: True
+            runner._ensure_structured_source_file = (
+                lambda _path, _keyboard: True
+            )
+            runner._ensure_structured_input_focus = lambda *_args: True
+            runner._type_structured_remainder = (
+                lambda _keyboard, _replacement, *_args: None
+            )
             resume_thread = threading.Thread(target=resume_when_paused, daemon=True)
             resume_thread.start()
             frame = ScreenFrame(
@@ -2003,7 +2910,7 @@ class PauseTests(unittest.TestCase):
         )
 
     def test_active_editor_outside_task_folder_is_rejected(self) -> None:
-        expected = Path(r"C:\Users\win11\Desktop\task\java\PaddleBalance.java")
+        expected = Path(r"C:\Users\example\Desktop\task\java\PaddleBalance.java")
         matching = EditorDocumentInfo(
             "vscode",
             expected.name,
@@ -2013,7 +2920,7 @@ class PauseTests(unittest.TestCase):
         unrelated = EditorDocumentInfo(
             "vscode",
             "notes.txt",
-            Path(r"C:\Users\win11\Desktop\notes.txt"),
+            Path(r"C:\Users\example\Desktop\notes.txt"),
             "notes.txt",
         )
         unknown_path = EditorDocumentInfo(
@@ -2031,7 +2938,7 @@ class PauseTests(unittest.TestCase):
     def test_unknown_editor_path_is_trusted_only_for_directly_opened_file(
         self,
     ) -> None:
-        expected = Path(r"C:\Users\win11\Desktop\task\backend\server.js")
+        expected = Path(r"C:\Users\example\Desktop\task\backend\server.js")
         unknown_path = EditorDocumentInfo(
             "vscode",
             expected.name,
@@ -2041,11 +2948,11 @@ class PauseTests(unittest.TestCase):
         same_name_other_path = EditorDocumentInfo(
             "vscode",
             expected.name,
-            Path(r"C:\Users\win11\Desktop\other\backend\server.js"),
+            Path(r"C:\Users\example\Desktop\other\backend\server.js"),
             expected.name,
         )
         other_direct_path = Path(
-            r"C:\Users\win11\Desktop\other\backend\server.js"
+            r"C:\Users\example\Desktop\other\backend\server.js"
         )
         self.assertTrue(
             classify_trusted_active_source_file(
@@ -2076,8 +2983,39 @@ class PauseTests(unittest.TestCase):
             )[0]
         )
 
+    def test_unique_filename_and_workspace_title_are_trusted(self) -> None:
+        expected = Path(
+            r"C:\Users\example\Desktop\task\01-BS模式\backend\tests\api.test.js"
+        )
+        vscode_document = EditorDocumentInfo(
+            "vscode",
+            "api.test.js - 01-BS模式 - Visual Studio Code",
+            None,
+            "api.test.js",
+        )
+        other_workspace = EditorDocumentInfo(
+            "vscode",
+            "api.test.js - 其他项目 - Visual Studio Code",
+            None,
+            "api.test.js",
+        )
+        self.assertTrue(
+            classify_trusted_active_source_file(
+                vscode_document,
+                {expected},
+                None,
+            )[0]
+        )
+        self.assertFalse(
+            classify_trusted_active_source_file(
+                other_workspace,
+                {expected},
+                None,
+            )[0]
+        )
+
     def test_active_source_attachment_is_selected_by_exact_path(self) -> None:
-        task_path = Path(r"C:\Users\win11\Desktop\task\task.txt")
+        task_path = Path(r"C:\Users\example\Desktop\task\task.txt")
         content = TaskContent(
             task=TaskFile(
                 path=task_path,
@@ -2096,13 +3034,13 @@ class PauseTests(unittest.TestCase):
         )
         selected = source_attachment_for_active_path(
             content,
-            Path(r"C:\Users\win11\Desktop\task\web\Main.java"),
+            Path(r"C:\Users\example\Desktop\task\web\Main.java"),
         )
         self.assertEqual(selected, 1)
         self.assertIsNone(
             source_attachment_for_active_path(
                 content,
-                Path(r"C:\Users\win11\Desktop\other\web\Main.java"),
+                Path(r"C:\Users\example\Desktop\other\web\Main.java"),
             )
         )
         unknown_path = EditorDocumentInfo(
@@ -2115,7 +3053,7 @@ class PauseTests(unittest.TestCase):
             source_attachment_for_active_document(
                 content,
                 unknown_path,
-                Path(r"C:\Users\win11\Desktop\task\web\Main.java"),
+                Path(r"C:\Users\example\Desktop\task\web\Main.java"),
             ),
             1,
         )
@@ -2123,7 +3061,7 @@ class PauseTests(unittest.TestCase):
             source_attachment_for_active_document(
                 content,
                 unknown_path,
-                Path(r"C:\Users\win11\Desktop\other\web\Main.java"),
+                Path(r"C:\Users\example\Desktop\other\web\Main.java"),
             )
         )
 
@@ -2157,6 +3095,33 @@ class PauseTests(unittest.TestCase):
                 13,
             )
         )
+
+    def test_vscode_line_position_falls_back_to_editor_focus_point(self) -> None:
+        with (
+            patch(
+                "taskpilot.caret._foreground_hwnd",
+                return_value=123,
+            ),
+            patch(
+                "taskpilot.caret._window_text",
+                return_value="server.js - Visual Studio Code",
+            ),
+            patch(
+                "taskpilot.caret._vscode_uia_state",
+                return_value=((88, 82), (452, 174, 1652, 974)),
+            ),
+            patch(
+                "taskpilot.caret._gui_thread_caret",
+                return_value=None,
+            ),
+        ):
+            point = vscode_line_screen_point(79, 5)
+        self.assertIsNotNone(point)
+        assert point is not None
+        self.assertGreaterEqual(point[0], 452)
+        self.assertLess(point[0], 1652)
+        self.assertGreaterEqual(point[1], 174)
+        self.assertLess(point[1], 974)
 
     def test_source_comments_are_required_and_normalized_for_java(self) -> None:
         self.assertTrue(source_task_requires_comments("请标注缺陷并修复 bug"))
@@ -2522,8 +3487,79 @@ class ModelProtocolTests(unittest.TestCase):
         self.assertEqual(edit.line_number, 61)
         self.assertEqual(edit.old_text, "round<=TOTAL_ROUNDS")
         self.assertEqual(edit.text, "round<TOTAL_ROUNDS")
+        self.assertEqual(edit.comment, "")
         self.assertFalse(edit.auto_comment)
+        self.assertEqual(plan.edits[1].comment, "")
         self.assertFalse(plan.edits[1].auto_comment)
+
+    def test_next_source_edit_must_match_the_current_snapshot(self) -> None:
+        plan = TaskPlan(
+            goal="继续半成品",
+            planned_edits=[
+                "frontend/js/app.js 第 3 行修正手机号提示",
+                "frontend/js/app.js 第 4 行修正隐藏逻辑",
+            ],
+        )
+        snapshot = (
+            "--- frontend/js/app.js ---\n"
+            "const phone=document.getElementById('phone');\n"
+            "phoneError.hidden=false;\n"
+            "phoneError.hidden=true;\n"
+        )
+        response = json.dumps(
+            {
+                "complete": False,
+                "checklist_index": 1,
+                "file_path": "frontend/js/app.js",
+                "line_number": 2,
+                "old_text": "phoneError.hidden=false;",
+                "text": "phoneError.classList.add('show');",
+                "comment": "",
+            },
+            ensure_ascii=False,
+        )
+        index, edit = parse_next_source_edit(response, snapshot, plan)
+        self.assertEqual(index, 1)
+        self.assertEqual(edit.old_text, "phoneError.hidden=false;")
+        with self.assertRaises(RuntimeError):
+            parse_next_source_edit(
+                response.replace(
+                    "phoneError.hidden=false;",
+                    "phoneError.hidden=missing;",
+                ),
+                snapshot,
+                plan,
+            )
+        satisfied = parse_next_source_edit(
+            json.dumps(
+                {
+                    "complete": False,
+                    "already_satisfied": True,
+                    "checklist_index": 2,
+                    "reason": "current source already matches",
+                }
+            ),
+            snapshot,
+            plan,
+        )
+        self.assertEqual(satisfied, (2, None))
+        indentation_only = parse_next_source_edit(
+            json.dumps(
+                {
+                    "complete": False,
+                    "already_satisfied": False,
+                    "checklist_index": 1,
+                    "file_path": "frontend/js/app.js",
+                    "line_number": 2,
+                    "old_text": "     phoneError.hidden=false;",
+                    "text": "    phoneError.hidden=false;",
+                    "comment": "",
+                }
+            ),
+            snapshot,
+            plan,
+        )
+        self.assertEqual(indentation_only, (1, None))
 
     def test_task_plan_accepts_multiline_structured_replacement(self) -> None:
         plan = parse_plan(
@@ -2625,7 +3661,7 @@ class ModelProtocolTests(unittest.TestCase):
         self.assertEqual(missing_structured_edit_lines(multiline), set())
 
     def test_every_todo_source_file_requires_a_structured_edit(self) -> None:
-        task_path = Path(r"C:\Users\win11\Desktop\task\task.txt")
+        task_path = Path(r"C:\Users\example\Desktop\task\task.txt")
         content = TaskContent(
             task=TaskFile(
                 path=task_path,
@@ -2673,6 +3709,201 @@ class ModelProtocolTests(unittest.TestCase):
             [r"frontend\js\app.js"],
         )
         self.assertEqual(todo_placeholder_line(content.source_attachments[1].text), 2)
+
+    def test_completed_todo_sections_do_not_block_remaining_todo_edit(
+        self,
+    ) -> None:
+        task_path = Path(r"C:\Users\example\Desktop\task\task.txt")
+        completed = (
+            "if (route) {\n"
+            "  // >>> 在此处开始编写 TODO-1 的后台接口代码 <<<\n"
+            "  return send(res, 201, body);\n"
+            "  // >>> TODO-1 后台接口代码结束 <<<\n"
+            "}\n"
+        )
+        pending = (
+            "// >>> 在此处开始编写 TODO-1 的前端代码 <<<\n"
+            "\n"
+            "// >>> TODO-1 前端代码结束 <<<\n"
+        )
+        content = TaskContent(
+            task=TaskFile(
+                path=task_path,
+                name=task_path.name,
+                suffix=".txt",
+                size=1,
+                modified_ns=1,
+                modified_at="2026-11-28 12:00",
+                status="pending",
+            ),
+            text="补全所有 TODO",
+            attachments=[
+                AttachmentFile(r"backend\server.js", 10, completed),
+                AttachmentFile(r"frontend\js\app.js", 20, pending),
+            ],
+        )
+        plan = TaskPlan(
+            goal="补全所有 TODO",
+            planned_edits=[
+                "backend/server.js 第 1-4 行完成后台接口",
+                "frontend/js/app.js 第 2 行补全前端逻辑",
+            ],
+        )
+        self.assertTrue(todo_placeholder_is_filled(completed))
+        self.assertFalse(todo_placeholder_is_filled(pending))
+        self.assertTrue(
+            todo_placeholder_is_filled(
+                "const created=await request('POST','/api/customers',{});\n"
+                "// >>> TODO-1 测试代码结束 <<<\n"
+            )
+        )
+        self.assertFalse(
+            todo_placeholder_is_filled(
+                "/* TODO-1 学生手工补齐测试代码 */\n"
+                "// >>> TODO-1 测试代码结束 <<<\n"
+            )
+        )
+        self.assertEqual(
+            [
+                attachment.relative_path
+                for attachment in missing_todo_source_attachments(
+                    content,
+                    plan,
+                )
+            ],
+            [r"frontend\js\app.js"],
+        )
+        self.assertEqual(
+            missing_required_structured_lines(content, plan),
+            {2},
+        )
+
+    def test_multiple_todo_sections_target_only_the_unfinished_section(
+        self,
+    ) -> None:
+        task_path = Path(r"C:\Users\example\Desktop\task\task.txt")
+        completed = (
+            "if (route) {\n"
+            "  // >>> 在此处开始编写 TODO-1 的后台接口代码 <<<\n"
+            "  return send(res, 201, body);\n"
+            "  // >>> TODO-1 后台接口代码结束 <<<\n"
+            "}\n"
+        )
+        mixed = (
+            "// setup\n"
+            "// >>> 在此处开始编写 TODO-1 的前端按钮逻辑 <<<\n"
+            "const ready=true;\n"
+            "// >>> TODO-1 前端按钮逻辑结束 <<<\n"
+            "\n"
+            "// >>> 在此处开始编写 TODO-1 的前端提交与渲染代码 <<<\n"
+            "\n"
+            "// >>> TODO-1 前端提交与渲染代码结束 <<<\n"
+        )
+        content = TaskContent(
+            task=TaskFile(
+                path=task_path,
+                name=task_path.name,
+                suffix=".txt",
+                size=1,
+                modified_ns=1,
+                modified_at="2026-12-02 21:30",
+                status="pending",
+            ),
+            text="补全所有 TODO",
+            attachments=[
+                AttachmentFile(r"backend\server.js", 10, completed),
+                AttachmentFile(r"frontend\js\app.js", 20, mixed),
+            ],
+        )
+        stale_plan = TaskPlan(
+            goal="补全所有 TODO",
+            planned_edits=["frontend/js/app.js 第 2 行补全按钮逻辑"],
+            edits=[
+                PlannedEdit(
+                    r"frontend\js\app.js",
+                    2,
+                    "// >>> 在此处开始编写 TODO-1 的前端按钮逻辑 <<<",
+                    "const ready=true;",
+                )
+            ],
+        )
+        pending_plan = TaskPlan(
+            goal="补全所有 TODO",
+            planned_edits=["frontend/js/app.js 第 6 行补全提交与渲染"],
+            edits=[
+                PlannedEdit(
+                    r"frontend\js\app.js",
+                    6,
+                    "// >>> 在此处开始编写 TODO-1 的前端提交与渲染代码 <<<",
+                    "async function submitRepair(payload){}",
+                )
+            ],
+        )
+
+        self.assertFalse(todo_placeholder_is_filled(mixed))
+        self.assertEqual(todo_placeholder_line(mixed), 6)
+        self.assertEqual(
+            todo_section_bounds_for_line(mixed.splitlines(), 6),
+            (6, 8),
+        )
+        self.assertEqual(
+            [
+                attachment.relative_path
+                for attachment in missing_todo_source_attachments(
+                    content,
+                    stale_plan,
+                )
+            ],
+            [r"frontend\js\app.js"],
+        )
+        self.assertEqual(
+            missing_todo_source_attachments(content, pending_plan),
+            [],
+        )
+        self.assertEqual(
+            preferred_initial_source_attachment(content).relative_path,
+            r"frontend\js\app.js",
+        )
+
+    def test_partial_todo_uses_surgical_edits_but_empty_todo_replaces_body(
+        self,
+    ) -> None:
+        partial = (
+            "// >>> 在此处开始编写 TODO-1 的前端代码 <<<\n"
+            "const phone=document.getElementById('phone');\n"
+            "phoneError.hidden=false;\n"
+            "phoneError.hidden=true;\n"
+            "// >>> TODO-1 前端代码结束 <<<\n"
+        ).splitlines()
+        self.assertIsNone(
+            structured_todo_replacement_bounds(
+                partial,
+                3,
+                "phoneError.hidden=false;",
+            )
+        )
+        self.assertEqual(
+            structured_todo_replacement_bounds(
+                partial,
+                1,
+                "// >>> 在此处开始编写 TODO-1 的前端代码 <<<",
+            ),
+            (1, 5),
+        )
+
+        empty = (
+            "// >>> 在此处开始编写 TODO-1 的前端代码 <<<\n"
+            "\n"
+            "// >>> TODO-1 前端代码结束 <<<\n"
+        ).splitlines()
+        self.assertEqual(
+            structured_todo_replacement_bounds(
+                empty,
+                1,
+                "// >>> 在此处开始编写 TODO-1 的前端代码 <<<",
+            ),
+            (1, 3),
+        )
 
     def test_planner_limits_checklist_to_explicit_defect_count(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -3104,16 +4335,16 @@ class ModelProtocolTests(unittest.TestCase):
 
 class CoordinateMappingTests(unittest.TestCase):
     def test_notepad3_title_matches_exact_source_folder(self) -> None:
-        source = Path(r"C:\Users\win11\Desktop\task\java\PaddleBalance.java")
+        source = Path(r"C:\Users\example\Desktop\task\java\PaddleBalance.java")
         self.assertTrue(
             title_matches_source_path(
-                r"* PaddleBalance.java [C:\Users\win11\Desktop\task\java] - Notepad3",
+                r"* PaddleBalance.java [C:\Users\example\Desktop\task\java] - Notepad3",
                 source,
             )
         )
         self.assertFalse(
             title_matches_source_path(
-                r"* PaddleBalance.java [C:\Users\win11\Desktop\other] - Notepad3",
+                r"* PaddleBalance.java [C:\Users\example\Desktop\other] - Notepad3",
                 source,
             )
         )
@@ -3169,6 +4400,67 @@ class TaskReaderTests(unittest.TestCase):
         self.assertIn("src/Example.java", context)
         self.assertIn("CURRENT SOURCE BUFFER is authoritative", context)
         self.assertNotIn("oldValue", context)
+
+    def test_current_source_snapshot_reads_latest_disk_content(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            task_path = root / "task.txt"
+            task_path.write_text("修改源码", encoding="utf-8")
+            source = root / "src" / "server.js"
+            source.parent.mkdir()
+            source.write_text("const value=1;\n", encoding="utf-8")
+            content = read_task(task_path)
+            source.write_text("const value=2;\n", encoding="utf-8")
+            snapshot = current_source_snapshot(content)
+        self.assertIn("const value=2;", snapshot)
+        self.assertNotIn("const value=1;", snapshot)
+
+    def test_source_attachments_refresh_full_text_from_disk(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            task_path = root / "task.txt"
+            task_path.write_text("补全末尾 TODO", encoding="utf-8")
+            source = root / "src" / "app.js"
+            source.parent.mkdir()
+            source.write_text(
+                "const prefix=true;\n"
+                + ("// filler\n" * 500)
+                + "// >>> 在此处开始编写 TODO-1 的前端提交代码 <<<\n"
+                + "// >>> TODO-1 前端提交代码结束 <<<\n",
+                encoding="utf-8",
+            )
+            content = TaskContent(
+                task=TaskFile(
+                    path=task_path,
+                    name=task_path.name,
+                    suffix=".txt",
+                    size=1,
+                    modified_ns=1,
+                    modified_at="2026-12-02 21:30",
+                    status="pending",
+                ),
+                text="补全末尾 TODO",
+                attachments=[
+                    AttachmentFile(r"src\app.js", source.stat().st_size, "// truncated")
+                ],
+            )
+
+            source_text = content.source_attachments[0].text
+
+        self.assertIn("TODO-1 前端提交代码结束", source_text)
+        self.assertEqual(todo_section_bounds_list(source_text.splitlines()), [(502, 503)])
+
+    def test_numbered_source_snapshot_restarts_per_file(self) -> None:
+        numbered = numbered_source_for_prompt(
+            "--- frontend/js/app.js ---\n"
+            "// setup\n"
+            "// >>> TODO-1 结束 <<<\n"
+            "\n"
+            "--- backend/server.js ---\n"
+            "const ready=true;\n"
+        )
+        self.assertIn("0001 | // setup", numbered)
+        self.assertIn("0001 | const ready=true;", numbered)
 
     def test_utf16_text_is_read_without_nul_bytes(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -3374,8 +4666,55 @@ class SettingsStoreTests(unittest.TestCase):
             self.assertEqual(loaded.api_key, "test-secret-value")
             self.assertTrue(loaded.has_saved_key)
 
+    def test_vscode_automation_settings_are_merged_and_restored(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            workspace = Path(directory)
+            settings = workspace / ".vscode" / "settings.json"
+            settings.parent.mkdir()
+            original = '{"editor.fontSize": 15}\n'
+            settings.write_text(original, encoding="utf-8")
+            guard = VSCodeAutomationSettings(workspace)
+            self.assertTrue(guard.apply())
+            active = json.loads(settings.read_text(encoding="utf-8"))
+            self.assertEqual(active["editor.fontSize"], 15)
+            self.assertEqual(active["editor.autoClosingBrackets"], "never")
+            self.assertEqual(active["editor.acceptSuggestionOnEnter"], "off")
+            guard.restore()
+            self.assertEqual(settings.read_text(encoding="utf-8"), original)
+
+    def test_common_source_root_groups_split_source_folders(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            task_path = root / "task.docx"
+            content = TaskContent(
+                task=TaskFile(
+                    path=task_path,
+                    name=task_path.name,
+                    suffix=".docx",
+                    size=1,
+                    modified_ns=1,
+                    modified_at="now",
+                    status="pending",
+                ),
+                text="task",
+                attachments=[
+                    AttachmentFile("01-BS模式/backend/server.js", 1),
+                    AttachmentFile("01-BS模式/frontend/js/app.js", 1),
+                ],
+            )
+            self.assertEqual(
+                common_source_root(content),
+                root / "01-BS模式",
+            )
+
 
 class NotificationPolicyTests(unittest.TestCase):
+    def test_run_indicator_uses_green_while_running_and_red_otherwise(
+        self,
+    ) -> None:
+        self.assertEqual(indicator_color(True), RUNNING_COLOR)
+        self.assertEqual(indicator_color(False), STOPPED_COLOR)
+
     def test_app_uses_sound_only_without_modal_or_tray_notifications(self) -> None:
         root = Path(__file__).resolve().parents[1]
         source = (root / "taskpilot" / "ui" / "main_window.py").read_text(

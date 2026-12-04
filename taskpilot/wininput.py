@@ -761,6 +761,31 @@ class WindowsInput:
                 delay += self.rng.uniform(0.06, 0.18)
             time.sleep(delay)
 
+    def select_lines_down(
+        self,
+        line_count: int,
+        pause_callback: Callable[[], None] | None = None,
+        include_line_end: bool = True,
+    ) -> None:
+        count = max(0, int(line_count))
+        shift = KEY_MAP["shift"]
+        self._key_down(shift)
+        try:
+            if count:
+                self.press_repeat(
+                    "down",
+                    count,
+                    pause_callback=pause_callback,
+                )
+            if include_line_end:
+                self.press_repeat(
+                    "end",
+                    1,
+                    pause_callback=pause_callback,
+                )
+        finally:
+            self._key_up(shift)
+
     def replace_current_line(
         self,
         text: str,
